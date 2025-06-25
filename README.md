@@ -3,6 +3,23 @@ I luved doing my digital logic assignments in LaTeX; however, it took me so much
 
 https://github.com/user-attachments/assets/dbaecbd9-bba6-479d-9b57-e355bcf90986
 
+## Installation
+
+### 1. Clone the Repository
+
+```bash
+git clone https://github.com/rm-rf-humans/Tikz-Circuits-GUI.git
+cd Tikz-Circuits-GUI
+```
+### 2. Install the Dependencies
+```bash
+pip install -r requirements.txt
+```
+### 3. Run the Project
+```bash
+python main.py
+```
+
 ## Shortcuts
 | Action               | Shortcut             |
 | :------------------: | :------------------: |

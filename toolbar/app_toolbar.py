@@ -17,6 +17,11 @@ class HorizontalActionsToolbar(QToolBar):
         self.wire_action.triggered.connect(lambda: self.parent_window.canvas.set_tool("wire"))
         self.addAction(self.wire_action)
 
+        self.text_action = QAction("Text", self.parent_window)
+        self.text_action.setShortcut('Ctrl+T')
+        self.text_action.triggered.connect(lambda: self.parent_window.canvas.set_tool("text"))
+        self.addAction(self.text_action)
+
         self.addSeparator()
 
         self.new_action = QAction("New", self.parent_window)

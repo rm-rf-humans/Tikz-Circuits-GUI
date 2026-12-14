@@ -27,7 +27,9 @@ class GuideLine(QGraphicsLineItem):
         self.update_line(position)
         
     def update_line(self, position):
-        """Update the line geometry"""
+        """Update the line geometry so the guide sits at scene `position`"""
+        # The line is drawn in item coordinates; dragging moves pos(), so subtract it
+        position -= self.pos().y() if self.orientation == 'horizontal' else self.pos().x()
         if self.orientation == 'horizontal':
             # Horizontal line spans the width of the scene
             self.setLine(self.scene_rect.left(), position, 
@@ -40,25 +42,17 @@ class GuideLine(QGraphicsLineItem):
     def get_position(self):
         """Get the current position of the guide"""
         if self.orientation == 'horizontal':
-            return self.line().y1()
+            return self.line().y1() + self.pos().y()
         else:
-            return self.line().x1()
+            return self.line().x1() + self.pos().x()
             
     def itemChange(self, change, value):
         """Handle item changes, especially position changes"""
         if change == QGraphicsItem.ItemPositionChange:
             # Constrain movement to the appropriate axis
             if self.orientation == 'horizontal':
-                # Only allow vertical movement
-                new_pos = QPointF(0, value.y())
-                # Update line position
-                self.update_line(value.y())
-            else:
-                # Only allow horizontal movement
-                new_pos = QPointF(value.x(), 0)
-                # Update line position
-                self.update_line(value.x())
-            return new_pos
+                return QPointF(0, value.y())  # Only allow vertical movement
+            return QPointF(value.x(), 0)  # Only allow horizontal movement
         return super().itemChange(change, value)
         
     def hoverEnterEvent(self, event):
@@ -91,6 +85,11 @@ class GuideLineManager:
         self.snap_enabled = True
         self.snap_threshold = 10  # pixels
         
+    def _prune(self):
+        """Forget guides removed from the scene (right-click or Delete)."""
+        self.horizontal_guides = [g for g in self.horizontal_guides if g.scene()]
+        self.vertical_guides = [g for g in self.vertical_guides if g.scene()]
+
     def add_horizontal_guide(self, y_position):
         """Add a horizontal guide line"""
         scene_rect = self.scene.sceneRect()
@@ -127,6 +126,7 @@ class GuideLineManager:
         """Get snapped position if close to a guide"""
         if not self.snap_enabled:
             return position
+        self._prune()
             
         snapped_pos = QPointF(position)
         
@@ -156,6 +156,7 @@ class GuideLineManager:
         
     def update_scene_rect(self, rect):
         """Update scene rectangle for all guides"""
+        self._prune()
         for guide in self.horizontal_guides + self.vertical_guides:
             guide.scene_rect = rect
             guide.update_line(guide.get_position())

@@ -1,53 +1,101 @@
 import sys
 import os
+import re
 import math
-from PyQt5.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QHBoxLayout, 
-                             QWidget, QToolBar, QAction, QGraphicsView, QGraphicsScene, 
+from PyQt5.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QHBoxLayout,
+                             QWidget, QToolBar, QAction, QGraphicsView, QGraphicsScene,
                              QGraphicsItem, QGraphicsRectItem, QGraphicsTextItem,
                              QToolBox, QPushButton, QLabel, QSpinBox, QLineEdit,
                              QTextEdit, QSplitter, QFileDialog, QMessageBox, QGroupBox,
                              QFormLayout, QComboBox, QGraphicsEllipseItem, QGraphicsPolygonItem,
-                             QGraphicsPathItem, QGridLayout, QFrame)
-from PyQt5.QtCore import Qt, QRectF, QPointF, pyqtSignal, QTimer, QPointF, QLineF
+                             QGraphicsPathItem, QGridLayout, QFrame, QInputDialog)
+from PyQt5.QtCore import Qt, QRect, QRectF, QPointF, pyqtSignal, QTimer, QLineF
 from PyQt5.QtGui import QPen, QBrush, QColor, QFont, QPainter, QPixmap, QPolygonF, QPainterPath, QPainterPathStroker, QTransform
-from pylatex import Document, TikZ, Command
-from pylatex.tikz import TikZNode, TikZDraw
+from pylatex import Document, Command, NoEscape
 
 
 from rulers import RulerManager
 from toolbar.app_toolbar import HorizontalActionsToolbar
 
+PX_PER_CM = 50  # scene pixels per TikZ centimetre
+PT_PER_CM = 28.4528
+
+GATE_TYPES = ["AND", "OR", "NOT", "NAND", "NOR", "XOR", "XNOR", "BUF"]
+TERMINAL_TYPES = ["INPUT", "OUTPUT"]
+# Block name -> (left/input pin labels, right/output pin labels). "CLK" is drawn as a clock triangle.
+BLOCK_SPECS = {
+    "D FF": (["D", "CLK"], ["Q", "Q'"]),
+    "T FF": (["T", "CLK"], ["Q", "Q'"]),
+    "JK FF": (["J", "CLK", "K"], ["Q", "Q'"]),
+    "SR FF": (["S", "CLK", "R"], ["Q", "Q'"]),
+    "MUX 2:1": (["I0", "I1", "S"], ["Y"]),
+    "MUX 4:1": (["I0", "I1", "I2", "I3", "S0", "S1"], ["Y"]),
+    "DEC 2:4": (["A1", "A0"], ["Y0", "Y1", "Y2", "Y3"]),
+    "Half Adder": (["A", "B"], ["S", "C"]),
+    "Full Adder": (["A", "B", "Cin"], ["S", "Cout"]),
+}
+COMPONENT_TYPES = GATE_TYPES + TERMINAL_TYPES + list(BLOCK_SPECS)
+
+# TikZ "X gate US" input-to-output length = minimum width + this offset (pt), measured with pdflatex.
+TIKZ_GATE_LENGTH_OFFSET_PT = {"and": 0.4, "or": -4.16, "xor": 2.22, "nand": 4.6,
+                              "nor": 0.01, "xnor": 6.39, "not": -1.79, "buffer": -5.49}
+
+
+def tikz_point(p):
+    """Scene point -> TikZ coordinate (cm, y axis up)."""
+    return f"({p.x() / PX_PER_CM + 0.0:.2f}, {-p.y() / PX_PER_CM + 0.0:.2f})"  # + 0.0 avoids "-0.00"
+
+
+def tikz_angle(angle):
+    """Qt rotates clockwise (y down), TikZ counter-clockwise."""
+    return (-angle) % 360
+
+
+def tikz_label(label):
+    return r"$\overline{Q}$" if label == "Q'" else label
+
+
+def make_component(component_type, x, y, inputs=2, label=""):
+    """Create the canvas item for a tool-panel component name."""
+    if component_type in TERMINAL_TYPES:
+        return TerminalItem(component_type, x, y, label)
+    if component_type in BLOCK_SPECS:
+        return BlockItem(component_type, x, y)
+    return GateItem(component_type, x, y, 1 if component_type in ("NOT", "BUF") else inputs)
+
+
 class CircuitCanvas(QGraphicsView):
     """Enhanced canvas with better connection handling"""
-    
+
     def __init__(self):
         super().__init__()
-        self.scene = QGraphicsScene()
+        self.scene = QGraphicsScene(self)  # owned by the view, so it outlives the scrollbars during teardown
+        # Wires change geometry whenever their endpoints move; a BSP index goes stale and breaks hit-testing.
+        self.scene.setItemIndexMethod(QGraphicsScene.NoIndex)
         self.setScene(self.scene)
-        
+
         # Set up the view
         self.setDragMode(QGraphicsView.RubberBandDrag)
         self.setRenderHint(QPainter.Antialiasing)
-        
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+
         # Drawing state
         self.current_tool = "select"
         self.connecting = False
         self.start_connection_point = None
         self.preview_wire = None
-        
+        self.tool_panel = None  # set by the main window; supplies input count / label for new parts
+
         # Set scene size
         self.scene.setSceneRect(-500, -500, 1000, 1000)
-        
+
         # Enable mouse tracking for preview wire
         self.setMouseTracking(True)
 
-        self.shift_pressed = False
-        self.shift_ctrl_pressed = False
-
-        self.grid_size = 25  
+        self.grid_size = 25
         self.snap_to_grid_enabled = True  # Renamed to avoid conflict
         self.show_grid = True
-        
+
         self.ruler_manager = RulerManager(self)
         self.rulers_enabled = True
 
@@ -55,166 +103,181 @@ class CircuitCanvas(QGraphicsView):
         """Draw grid background"""
         if self.show_grid:
             painter.setPen(QPen(QColor(200, 200, 200), 0.5))
-            
+
             # Draw vertical lines
             left = int(rect.left()) - (int(rect.left()) % self.grid_size)
             top = int(rect.top()) - (int(rect.top()) % self.grid_size)
-            
+
             lines = []
             x = left
             while x < rect.right():
                 lines.append(QLineF(x, rect.top(), x, rect.bottom()))
                 x += self.grid_size
-                
+
             # Draw horizontal lines
             y = top
             while y < rect.bottom():
                 lines.append(QLineF(rect.left(), y, rect.right(), y))
                 y += self.grid_size
-                
+
             painter.drawLines(lines)
-        
+
         super().drawBackground(painter, rect)
-        
+
     def snap_position_to_grid(self, pos):
         # First snap to grid if enabled
         if self.snap_to_grid_enabled:
             x = round(pos.x() / self.grid_size) * self.grid_size
             y = round(pos.y() / self.grid_size) * self.grid_size
             pos = QPointF(x, y)
-        
+
         # Then snap to guides if enabled and ruler_manager exists
         if hasattr(self, 'ruler_manager') and self.ruler_manager:
             pos = self.ruler_manager.get_snap_position(pos)
-        
+
         return pos
 
     def set_tool(self, tool):
         """Set the current drawing tool"""
         self.current_tool = tool
+        self.cancel_connection()
         if tool == "select":
             self.setDragMode(QGraphicsView.RubberBandDrag)
-            self.cancel_connection()
         else:
             self.setDragMode(QGraphicsView.NoDrag)
-    
+
     def cancel_connection(self):
         """Cancel current connection operation"""
-        if self.connecting and self.preview_wire:
+        if self.preview_wire:
             self.scene.removeItem(self.preview_wire)
             self.preview_wire = None
         self.connecting = False
         self.start_connection_point = None
-    
+
+    def item_near(self, view_pos, types):
+        """Topmost item of the given types within a few pixels of view_pos (pins are tiny)."""
+        r = 5
+        for item in self.items(QRect(view_pos.x() - r, view_pos.y() - r, 2 * r + 1, 2 * r + 1)):
+            if isinstance(item, types):
+                return item
+        return None
+
+    def wire_target(self, scene_pos):
+        """Where the wire being drawn ends for this mouse position.
+
+        Shift: orthogonal from the start point. Shift+Ctrl: also snap the free axis to the grid.
+        The locked axis is never snapped, so the wire stays straight even from off-grid pins.
+        """
+        modifiers = QApplication.keyboardModifiers()
+        if not (modifiers & Qt.ShiftModifier):
+            return scene_pos
+        start = self.start_connection_point.get_scene_pos()
+        snapped = self.snap_position_to_grid(scene_pos) if modifiers & Qt.ControlModifier else scene_pos
+        if abs(scene_pos.x() - start.x()) > abs(scene_pos.y() - start.y()):
+            return QPointF(snapped.x(), start.y())
+        return QPointF(start.x(), snapped.y())
+
+    def split_wire(self, wire, scene_pos):
+        """Insert a junction into `wire` at its point closest to scene_pos and return it."""
+        a = wire.start_connection.get_scene_pos()
+        b = wire.end_connection.get_scene_pos()
+        d = b - a
+        length_sq = d.x() ** 2 + d.y() ** 2
+        t = 0.0 if length_sq == 0 else QPointF.dotProduct(scene_pos - a, d) / length_sq
+        p = QLineF(a, b).pointAt(max(0.0, min(1.0, t)))
+
+        junction = JunctionPoint(p.x(), p.y())
+        self.scene.addItem(junction)
+        end = wire.end_connection
+        wire.prepareGeometryChange()
+        end.remove_wire(wire)
+        wire.end_connection = junction
+        junction.add_wire(wire)
+        self.scene.addItem(WireItem(junction, end))
+        return junction
+
     def mousePressEvent(self, event):
         if self.current_tool == "select":
             super().mousePressEvent(event)
         elif self.current_tool == "wire":
-            if event.button() == Qt.LeftButton:
-                # Check if we clicked on a connection point or junction
-                item = self.itemAt(event.pos())
-                scene_pos = self.mapToScene(event.pos())
-                
-                if isinstance(item, (ConnectionPoint, JunctionPoint)):
-                    if not self.connecting:
-                        # Start connection
-                        self.start_connection_point = item
-                        self.connecting = True
-                        # Create preview wire
-                        initial_pos = item.get_scene_pos()
-                        self.preview_wire = PreviewWire(item, initial_pos)
-                        self.scene.addItem(self.preview_wire)
-                    else:
-                        # Complete connection
-                        if item != self.start_connection_point:
-                            if self.is_valid_connection(self.start_connection_point, item):
-                                wire = WireItem(self.start_connection_point, item)
-                                self.scene.addItem(wire)
-                        
-                        self.cancel_connection()
-                elif self.connecting:
-                    start_pos = self.start_connection_point.get_scene_pos()
-                    # Create junction at mouse position
-                    if self.shift_pressed:
-                        dx = scene_pos.x() - start_pos.x()
-                        dy = scene_pos.y() - start_pos.y()
-                        if abs(dx) > abs(dy):
-                            #temp_pos_for_x_snap = QPointF(scene_pos.x(), start_pos.y())
-                            #snapped_temp_pos = self.snap_position_to_grid(temp_pos_for_x_snap)
-                            final_junction_pos = QPointF(scene_pos.x(), start_pos.y())
-                            if self.shift_ctrl_pressed:
-                                final_junction_pos = self.snap_position_to_grid(final_junction_pos)
-
-                        else:
-                            #temp_pos_for_y_snap = QPointF(start_pos.x(), scene_pos.y())
-                            #snapped_pos = self.snap_position_to_grid(scene_pos)
-                            final_junction_pos = QPointF(start_pos.x(), scene_pos.y())                            
-                            if self.shift_ctrl_pressed:
-                                final_junction_pos = self.snap_position_to_grid(final_junction_pos)
-                
-                        junction = JunctionPoint(final_junction_pos.x(), final_junction_pos.y())
-                    
-                    # elif self.shift_ctrl_pressed:
-                    #     # start_pos = self.start_connection_point.scenePos()
-                    #     dx = scene_pos.x() - start_pos.x()
-                    #     dy = scene_pos.y() - start_pos.y()
-                    #     if abs(dx) > abs(dy):
-                    #         junction_pos = QPointF(scene_pos.x(), start_pos.y())
-                    #     else:
-                    #         junction_pos = QPointF(start_pos.x(), scene_pos.y())
-                        
-                    #     junction_pos = self.snap_position_to_grid(junction_pos)
-                    #     junction = JunctionPoint(junction_pos.x(), junction_pos.y())
-
-                    else:
-                        snapped_pos = scene_pos
-                        junction = JunctionPoint(snapped_pos.x(), snapped_pos.y())
-                            
-                    self.scene.addItem(junction)
-                    
-                    # Connect start point to junction
-                    wire1 = WireItem(self.start_connection_point, junction)
-                    self.scene.addItem(wire1)
-                    
-                    # Start new connection from junction
-                    self.start_connection_point = junction
-                    if self.preview_wire:
-                        self.scene.removeItem(self.preview_wire)
-                    snapped_mouse_pos_for_preview = self.snap_position_to_grid(scene_pos)
-                    self.preview_wire = PreviewWire(junction, snapped_mouse_pos_for_preview)
-                    self.scene.addItem(self.preview_wire)
-                else:
-                    # Cancel connection if clicking elsewhere
-                    self.cancel_connection()
-            elif event.button() == Qt.RightButton:
-                # Right click cancels connection
+            if event.button() == Qt.RightButton:
                 self.cancel_connection()
-        
-        # Fixed: Gate placement logic moved out of wire tool block
-        elif self.current_tool in ["AND", "OR", "NOT", "NAND", "NOR", "XOR", "XNOR"]:
+            elif event.button() == Qt.LeftButton:
+                self.handle_wire_click(event.pos())
+        elif self.current_tool == "text":
             if event.button() == Qt.LeftButton:
-                scene_pos = self.mapToScene(event.pos())
-                # Snap to grid
-                snapped_pos = self.snap_position_to_grid(scene_pos)
-                inputs = 1 if self.current_tool == "NOT" else 2
-                gate = GateItem(self.current_tool, snapped_pos.x(), snapped_pos.y(), inputs)
-                self.scene.addItem(gate)
+                if isinstance(self.itemAt(event.pos()), TextItem):
+                    super().mousePressEvent(event)
+                    return
+                text = TextItem("Text", self.mapToScene(event.pos()))
+                self.scene.addItem(text)
+                text.start_editing()
+        elif self.current_tool in COMPONENT_TYPES:
+            if event.button() == Qt.LeftButton:
+                snapped_pos = self.snap_position_to_grid(self.mapToScene(event.pos()))
+                inputs, label = 2, ""
+                if self.tool_panel:
+                    inputs = int(self.tool_panel.inputs_combo.currentText())
+                    label = self.tool_panel.value_edit.text().strip()
+                if self.current_tool in TERMINAL_TYPES and not label:
+                    label = self.next_terminal_label(self.current_tool)
+                self.scene.addItem(make_component(self.current_tool, snapped_pos.x(), snapped_pos.y(), inputs, label))
+
+    def next_terminal_label(self, terminal_type):
+        count = sum(isinstance(i, TerminalItem) and i.gate_type == terminal_type for i in self.scene.items())
+        if terminal_type == "INPUT":
+            return chr(ord("A") + count) if count < 26 else f"X{count}"
+        return "F" if count == 0 else f"F{count}"
+
+    def handle_wire_click(self, view_pos):
+        scene_pos = self.mapToScene(view_pos)
+        point = self.item_near(view_pos, (ConnectionPoint, JunctionPoint))
+        wire = None if point else self.item_near(view_pos, WireItem)
+
+        if not self.connecting:
+            if wire:  # start a branch from the middle of an existing wire
+                point = self.split_wire(wire, scene_pos)
+            if point and self.can_start_from(point):
+                self.start_connection_point = point
+                self.connecting = True
+                self.preview_wire = PreviewWire(point, point.get_scene_pos())
+                self.scene.addItem(self.preview_wire)
+            return
+
+        target = self.wire_target(scene_pos)
+        start = self.start_connection_point
+        if wire and start not in (wire.start_connection, wire.end_connection):
+            point = self.split_wire(wire, target)  # T-junction onto an existing wire
+
+        if point:
+            if point is not start and self.is_valid_connection(start, point):
+                self.scene.addItem(WireItem(start, point))
+            self.cancel_connection()
+            return
+
+        # Empty space: drop a bend junction and keep drawing from it
+        junction = JunctionPoint(target.x(), target.y())
+        self.scene.addItem(junction)
+        self.scene.addItem(WireItem(start, junction))
+        self.start_connection_point = junction
+        self.preview_wire.prepareGeometryChange()
+        self.preview_wire.start_point = junction
+        self.preview_wire.update_end_pos(target)
+
+    def can_start_from(self, point):
+        return not (isinstance(point, ConnectionPoint) and point.point_type == 'input' and point.connected_wires)
 
     def toggle_rulers(self):
         if hasattr(self, 'ruler_manager') and self.ruler_manager:
             self.ruler_manager.toggle_rulers()
-    
+
     def clear_guides(self):
         if hasattr(self, 'ruler_manager') and self.ruler_manager:
             self.ruler_manager.clear_guides()
-        
+
     def set_guide_snap_enabled(self, enabled):
         if hasattr(self, 'ruler_manager') and self.ruler_manager:
             self.ruler_manager.set_guide_snap_enabled(enabled)
-
-    # def toggle_grid_snap(self):
-    #     """Toggle grid snapping on/off"""
-    #     self.snap_to_grid_enabled = not self.snap_to_grid_enabled
 
     def toggle_grid_display(self):
         """Toggle grid display on/off"""
@@ -225,84 +288,123 @@ class CircuitCanvas(QGraphicsView):
         """Set grid size"""
         self.grid_size = max(5, size)
         self.viewport().update()
-    
+
+    def zoom(self, factor):
+        """Zoom by factor, limited to 20%..500%."""
+        if 0.2 <= self.transform().m11() * factor <= 5:
+            self.scale(factor, factor)
+            self.ruler_manager.update_rulers()
+
+    def reset_zoom(self):
+        self.resetTransform()
+        self.ruler_manager.update_rulers()
+
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.ControlModifier:
+            self.zoom(1.15 if event.angleDelta().y() > 0 else 1 / 1.15)
+        else:
+            super().wheelEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.ruler_manager.update_rulers()
+
     def mouseMoveEvent(self, event):
         if self.connecting and self.preview_wire:
-            scene_pos = self.mapToScene(event.pos())
-            
-            # Check if shift is pressed for orthogonal routing
-            if self.shift_pressed:
-                start_pos = self.start_connection_point.get_scene_pos()
-                
-                # Calculate orthogonal position
-                dx = scene_pos.x() - start_pos.x()
-                dy = scene_pos.y() - start_pos.y()
-                
-                # Choose the dominant direction
-                if abs(dx) > abs(dy):
-                    # Horizontal first
-                    ortho_pos = QPointF(scene_pos.x(), start_pos.y())
-                else:
-                    # Vertical first  
-                    ortho_pos = QPointF(start_pos.x(), scene_pos.y())
-                
-                self.preview_wire.update_end_pos(ortho_pos)
-            else:
-                self.preview_wire.update_end_pos(scene_pos)
-        
+            self.preview_wire.update_end_pos(self.wire_target(self.mapToScene(event.pos())))
         super().mouseMoveEvent(event)
 
     def keyPressEvent(self, event):
         """Handle key presses"""
-        # modifiers = 
+        focus = self.scene.focusItem()
+        if isinstance(focus, TextItem) and focus.is_editing():
+            super().keyPressEvent(event)  # typing into a text label
+            return
 
+        ctrl = event.modifiers() & Qt.ControlModifier
         if event.key() == Qt.Key_Escape:
             self.cancel_connection()
-        elif event.key() == Qt.Key_Shift:
-            self.shift_pressed = True
-        # elif (event.modifiers() & Qt.ShiftModifier) and (event.modifiers() & Qt.ControlModifier):
-        elif event.key() == Qt.Key_Control:
-            self.shift_ctrl_pressed = True
+        elif ctrl and event.key() in (Qt.Key_Plus, Qt.Key_Equal):
+            self.zoom(1.25)
+        elif ctrl and event.key() == Qt.Key_Minus:
+            self.zoom(0.8)
+        elif ctrl and event.key() == Qt.Key_0:
+            self.reset_zoom()
         elif event.key() == Qt.Key_G:
-            self.toggle_grid_display()  # G key toggles grid display
-        # elif event.key() == Qt.Key_S and event.modifiers() == Qt.ControlModifier:
-        #     self.toggle_grid_snap()  # Ctrl+S toggles grid snapping
+            self.toggle_grid_display()
+        elif event.key() == Qt.Key_R and not ctrl:
+            self.toggle_rulers()
         super().keyPressEvent(event)
 
-    def keyReleaseEvent(self, event):
-        modifiers = event.modifiers()
-
-        if event.key() == Qt.Key_Shift:
-            self.shift_pressed = False
-            # self.shift_ctrl_pressed = False
-
-        elif event.key() == Qt.Key_Control:
-            self.shift_ctrl_pressed = False
-        super().keyReleaseEvent(event)
+    def net_outputs(self, point):
+        """Output pins electrically connected to point through wires and junctions."""
+        seen, stack, outputs = {point}, [point], set()
+        while stack:
+            p = stack.pop()
+            if isinstance(p, ConnectionPoint) and p.point_type == 'output':
+                outputs.add(p)
+            for wire in p.connected_wires:
+                for q in (wire.start_connection, wire.end_connection):
+                    if q is not None and q not in seen:
+                        seen.add(q)
+                        stack.append(q)
+        return outputs
 
     def is_valid_connection(self, point1, point2):
         """Enhanced connection validation"""
         if point1 == point2:
             return False
-        
-        if isinstance(point1, JunctionPoint) or isinstance(point2, JunctionPoint):
-            return True
-        
-        if hasattr(point1, 'point_type') and hasattr(point2, 'point_type'):
-            if point1.point_type == point2.point_type:
+
+        # An input pin takes exactly one wire, whether it comes from a pin or a junction
+        for p in (point1, point2):
+            if isinstance(p, ConnectionPoint) and p.point_type == 'input' and p.connected_wires:
                 return False
-        
-        if hasattr(point1, 'parent_gate') and hasattr(point2, 'parent_gate'):
-            if point1.parent_gate == point2.parent_gate:
+
+        if isinstance(point1, ConnectionPoint) and isinstance(point2, ConnectionPoint):
+            if point1.point_type == point2.point_type or point1.parent_gate == point2.parent_gate:
                 return False
-        
-        if hasattr(point1, 'point_type') and point1.point_type == 'input' and len(point1.connected_wires) > 0:
-            return False
-        if hasattr(point2, 'point_type') and point2.point_type == 'input' and len(point2.connected_wires) > 0:
-            return False
-        
-        return True
-    
+
+        if any(point2 in (w.start_connection, w.end_connection) for w in point1.connected_wires):
+            return False  # already wired directly
+
+        # Never short two outputs together, even through junctions
+        return len(self.net_outputs(point1) | self.net_outputs(point2)) <= 1
+
+    def component_ids(self, components):
+        """TikZ node names: type name, numbered when the type is used more than once."""
+        ids = {}
+        for i, comp in enumerate(components):
+            slug = re.sub(r'[^a-z0-9]', '', comp.gate_type.lower())
+            same_type = sum(c.gate_type == comp.gate_type for c in components)
+            ids[comp] = f"{slug}{i+1}" if same_type > 1 else slug
+        return ids
+
+    def get_tikz_lines(self):
+        """The tikzpicture environment for everything on the canvas."""
+        items = self.scene.items()
+        components = [i for i in items if isinstance(i, GateItem)]
+        wires = [i for i in items if isinstance(i, WireItem) and i.start_connection and i.end_connection]
+        # Bends need no dot; a dot marks a real connection of 3+ wires (T-junction)
+        dots = [i for i in items if isinstance(i, JunctionPoint) and len(i.connected_wires) >= 3]
+        texts = [i for i in items if isinstance(i, TextItem)]
+
+        lines = ["\\begin{tikzpicture}[line cap=round, line join=round]"]
+        if components:
+            lines.append("    % Components")
+            ids = self.component_ids(components)
+            lines += [comp.get_tikz_code(ids[comp]) for comp in components]
+        if dots:
+            lines += ["    ", "    % Junctions"]
+            lines += [dot.get_tikz_code() for dot in dots]
+        if wires:
+            lines += ["    ", "    % Connections"]
+            lines += [wire.get_tikz_code() for wire in wires]
+        if texts:
+            lines += ["    ", "    % Text"]
+            lines += [text.get_tikz_code() for text in texts]
+        lines.append("\\end{tikzpicture}")
+        return lines
+
     def get_all_tikz_code(self):
         """Generate TikZ code for all items in the scene"""
         tikz_code = []
@@ -310,217 +412,82 @@ class CircuitCanvas(QGraphicsView):
         tikz_code.append("\\usetikzlibrary{positioning, shapes.gates.logic.US, calc}")
         tikz_code.append("\\usepackage{amsmath}")
         tikz_code.append("\\begin{document}")
-        tikz_code.append("\\begin{tikzpicture}")
-        
-        # Get all items
-        gates = [item for item in self.scene.items() if isinstance(item, GateItem)]
-        junctions = [item for item in self.scene.items() if isinstance(item, JunctionPoint)]
-        wires = [item for item in self.scene.items() if isinstance(item, WireItem)]
-        
-        # Create gate ID mapping
-        gate_id_map = {}
-        for i, gate in enumerate(gates):
-            gate_type_count = len([g for g in gates if g.gate_type == gate.gate_type])
-            if gate_type_count > 1:
-                gate_id = f"{gate.gate_type.lower()}{i+1}"
-            else:
-                gate_id = gate.gate_type.lower()
-            gate_id_map[gate] = gate_id
-        
-        # Create junction ID mapping
-        junction_id_map = {}
-        for i, junction in enumerate(junctions):
-            junction_id_map[junction] = f"junction{i+1}"
-        
-        # Add gates section
-        if gates:
-            tikz_code.append("    % Gates")
-            for gate in gates:
-                gate_id = gate_id_map[gate]
-                tikz_code.append(gate.get_tikz_code(gate_id))
-        
-        # Add junctions section
-        if junctions:
-            tikz_code.append("    ")
-            tikz_code.append("    % Junctions")
-            for junction in junctions:
-                junction_id = junction_id_map[junction]
-                tikz_code.append(junction.get_tikz_code(junction_id))
-        
-        # Add connections section
-        if wires:
-            tikz_code.append("    ")
-            tikz_code.append("    % Connections")
-            for wire in wires:
-                if wire.start_connection and wire.end_connection:
-                    start_ref = self.get_connection_reference(wire.start_connection, gate_id_map, junction_id_map)
-                    end_ref = self.get_connection_reference(wire.end_connection, gate_id_map, junction_id_map)
-                    if start_ref and end_ref:
-                        tikz_code.append(wire.get_tikz_code(start_ref, end_ref))
-        
-        tikz_code.append("\\end{tikzpicture}")
+        tikz_code += self.get_tikz_lines()
         tikz_code.append("\\end{document}")
         return "\n".join(tikz_code)
-    
-    def get_connection_reference(self, connection, gate_id_map, junction_id_map):
-        """Get TikZ reference for a connection point"""
-        if isinstance(connection, JunctionPoint):
-            return junction_id_map.get(connection)
-        elif isinstance(connection, ConnectionPoint):
-            gate = connection.parent_gate
-            if gate in gate_id_map:
-                gate_id = gate_id_map[gate]
-                if connection.point_type == 'output':
-                    return f"{gate_id}.output" # Default output anchor
-                else: # input
-                    # Default input anchor. TikZ gates handle multiple inputs with 'input 1', 'input 2' etc.
-                    if gate_id == "not":
-                        return f"{gate_id}.input"                        
-                    return f"{gate_id}.input {connection.index + 1}"
-        return None
-    
+
     def generate_complete_document(self):
         """Generate a complete LaTeX document with the circuit"""
-        doc = Document(documentclass='standalone', 
+        doc = Document(documentclass='standalone',
                       document_options=['tikz', 'border=15pt'])
-        
+
         # Add required packages and libraries
         doc.packages.append(Command('usetikzlibrary', 'positioning, shapes.gates.logic.US, calc'))
         doc.packages.append(Command('usepackage', 'amsmath'))
-        
-        # Get all items
-        gates = [item for item in self.scene.items() if isinstance(item, GateItem)]
-        junctions = [item for item in self.scene.items() if isinstance(item, JunctionPoint)]
-        wires = [item for item in self.scene.items() if isinstance(item, WireItem)]
-        
-        # Create ID mappings
-        gate_id_map = {}
-        for i, gate in enumerate(gates):
-            gate_type_count = len([g for g in gates if g.gate_type == gate.gate_type])
-            if gate_type_count > 1:
-                gate_id = f"{gate.gate_type.lower()}{i+1}"
-            else:
-                gate_id = gate.gate_type.lower()
-            gate_id_map[gate] = gate_id
-        
-        junction_id_map = {}
-        for i, junction in enumerate(junctions):
-            junction_id_map[junction] = f"junction{i+1}"
-        
-        with doc.create(TikZ()) as tikz:
-            # Add gates
-            for gate in gates:
-                gate_id = gate_id_map[gate]
-                x, y = gate.pos().x() / 50, -gate.pos().y() / 50 # TikZ uses a different y-axis direction
-                
-                tikz_gates = {
-                    "AND": "and gate US",
-                    "OR": "or gate US", 
-                    "NOT": "not gate US",
-                    "NAND": "nand gate US",
-                    "NOR": "nor gate US",
-                    "XOR": "xor gate US",
-                    "XNOR": "xnor gate US"
-                }
-                
-                gate_name = tikz_gates.get(gate.gate_type, "and gate US")
-                inputs_spec = f", inputs={gate.num_inputs}" if gate.num_inputs >= 2 else ""
-             
-                tikz_rotation_angle = gate.angle
-                if gate.angle == 90:
-                    tikz_rotation_angle = 360-90
-                elif gate.angle == 270:
-                    tikz_rotation_angle = 360-270
-                
-                rotation_spec = f", rotate={gate.angle}" if gate.angle != 0 else ""
-                             
-                tikz.append(Command('node', 
-                                  options=[f'{gate_name}, draw{inputs_spec}{rotation_spec}'],
-                                  arguments=[f'({gate_id})'],
-                                  extra_arguments=f'at ({x:.2f}, {y:.2f}) {{}}'))
-            
-            # Add junctions
-            for junction in junctions:
-                junction_id = junction_id_map[junction]
-                x, y = junction.pos().x() / 50, -junction.pos().y() / 50
-                tikz.append(Command('node', 
-                                  options=['circle, fill, inner sep=1pt'],
-                                  arguments=[f'({junction_id})'],
-                                  extra_arguments=f'at ({x:.2f}, {y:.2f}) {{}}'))
-            
-            # Add connections
-            for wire in wires:
-                if wire.start_connection and wire.end_connection:
-                    start_ref = self.get_connection_reference(wire.start_connection, gate_id_map, junction_id_map)
-                    end_ref = self.get_connection_reference(wire.end_connection, gate_id_map, junction_id_map)
-                    if start_ref and end_ref:
-                        tikz.append(Command('draw', arguments=[f'({start_ref}) -- ({end_ref})']))
-        
+        doc.append(NoEscape("\n".join(self.get_tikz_lines())))
         return doc
 
 class JunctionPoint(QGraphicsEllipseItem):
     """Junction point for splitting connections"""
-    
+
     def __init__(self, x, y):
         super().__init__(-4, -4, 8, 8)  # Slightly larger than connection points
         self.setPos(x, y)
-        
+
         # Style - filled black circle
         self.setPen(QPen(QColor(0, 0, 0), 2))
         self.setBrush(QBrush(QColor(0, 0, 0)))
-        
+
         # Make it movable and selectable
         self.setFlag(QGraphicsItem.ItemIsMovable, True)
         self.setFlag(QGraphicsItem.ItemIsSelectable, True)
         self.setFlag(QGraphicsItem.ItemSendsGeometryChanges, True)
         self.setAcceptHoverEvents(True)
-        
+
         # Connected wires
         self.connected_wires = []
-        
+
     def hoverEnterEvent(self, event):
         self.setBrush(QBrush(QColor(100, 100, 100)))
         super().hoverEnterEvent(event)
-        
+
     def hoverLeaveEvent(self, event):
         self.setBrush(QBrush(QColor(0, 0, 0)))
         super().hoverLeaveEvent(event)
-    
+
     def get_scene_pos(self):
         """Get the absolute scene position of this junction point"""
-        # return self.mapToScene(self.boundingRect().center())
         return self.mapToScene(QPointF(0, 0))
-    
+
     def add_wire(self, wire):
         """Add a wire connected to this point"""
         self.connected_wires.append(wire)
-    
+
     def remove_wire(self, wire):
         """Remove a wire from this point"""
         if wire in self.connected_wires:
             self.connected_wires.remove(wire)
-    
+
     def itemChange(self, change, value):
         """Handle item changes (like position changes)"""
-        if change == QGraphicsItem.ItemPositionChange:
-            # Update connected wires when junction moves
+        # Before the move: let wires invalidate their old area. After: redraw at the new one.
+        if change in (QGraphicsItem.ItemPositionChange, QGraphicsItem.ItemPositionHasChanged):
             self.update_connected_wires()
         return super().itemChange(change, value)
-    
+
     def update_connected_wires(self):
         """Update all wires connected to this junction"""
         for wire in self.connected_wires:
             wire.update_position()
-    
-    def get_tikz_code(self, junction_id):
-        """Generate TikZ code for this junction"""
-        x, y = self.pos().x() / 50, -self.pos().y() / 50
-        return f"    \\node[circle, fill, inner sep=1pt] ({junction_id}) at ({x:.2f}, {y:.2f}) {{}};"
+
+    def get_tikz_code(self):
+        """TikZ connection dot for this junction"""
+        return f"    \\fill {tikz_point(self.get_scene_pos())} circle (1.5pt);"
 
 
 class ConnectionPoint(QGraphicsEllipseItem):
     """Visual connection point for gate inputs/outputs"""
-    
+
     def __init__(self, parent_gate, point_type, index, x, y):
         super().__init__(-3, -3, 6, 6)  # Small circle
         self.parent_gate = parent_gate
@@ -528,36 +495,36 @@ class ConnectionPoint(QGraphicsEllipseItem):
         self.index = index
         self.setPos(x, y)
         self.setParentItem(parent_gate)
-        
+
         # Style
         self.setPen(QPen(QColor(100, 100, 100), 1))
         self.setBrush(QBrush(QColor(200, 200, 200)))
-        
+
         # Make it hoverable
         self.setAcceptHoverEvents(True)
         self.setFlag(QGraphicsItem.ItemIsSelectable, False)
-        
+
         # Connected wires
         self.connected_wires = []
-        
+
     def hoverEnterEvent(self, event):
         self.setBrush(QBrush(QColor(100, 255, 100)))
         self.setPen(QPen(QColor(0, 200, 0), 2))
         super().hoverEnterEvent(event)
-        
+
     def hoverLeaveEvent(self, event):
         self.setBrush(QBrush(QColor(200, 200, 200)))
         self.setPen(QPen(QColor(100, 100, 100), 1))
         super().hoverLeaveEvent(event)
-    
+
     def get_scene_pos(self):
         """Get the absolute scene position of this connection point"""
-        return self.mapToScene(self.boundingRect().center())
-    
+        return self.mapToScene(QPointF(0, 0))
+
     def add_wire(self, wire):
         """Add a wire connected to this point"""
         self.connected_wires.append(wire)
-    
+
     def remove_wire(self, wire):
         """Remove a wire from this point"""
         if wire in self.connected_wires:
@@ -566,43 +533,50 @@ class ConnectionPoint(QGraphicsEllipseItem):
 
 class GateItem(QGraphicsItem):
     """Custom graphics item for logic gates with proper shapes"""
-    
+
     def __init__(self, gate_type, x, y, inputs=2):
         super().__init__()
         self.gate_type = gate_type
         self.num_inputs = inputs
         self.setPos(x, y)
-        
+
         # Make it movable and selectable
         self.setFlag(QGraphicsItem.ItemIsMovable, True)
         self.setFlag(QGraphicsItem.ItemIsSelectable, True)
         self.setFlag(QGraphicsItem.ItemSendsGeometryChanges, True)
-        
-        # Gate dimensions
-        self.width = 80
-        self.height = 60
+
+        # Item dimensions
+        self.width, self.height = self.size()
         self.angle = 0 # Angle for rotation
-        
+
         # Connection points
         self.input_points = []
         self.output_points = []
-        
+
         self.create_connection_points()
-        
+
+    def size(self):
+        return 80, 60
+
+    def pin_layout(self):
+        """Unrotated (type, local position) of every pin: inputs first, then outputs."""
+        if self.num_inputs == 2:
+            ys = [-5.0, 5.0]
+        else:
+            spacing = self.height / (self.num_inputs + 1)
+            ys = [spacing * (i + 1) - self.height / 2 for i in range(self.num_inputs)]
+        return [('input', QPointF(-12, y)) for y in ys] + [('output', QPointF(self.width, 0))]
+
+    def body_rect(self):
+        return QRectF(0, -self.height / 2, self.width, self.height)
+
     def rotate_gate(self):
+        self.prepareGeometryChange() # Notify before the bounding rect changes
         self.angle = (self.angle + 90) % 360
-        self.prepareGeometryChange() # Notify that geometry is changing
-        
-        for point in self.input_points + self.output_points:
-            if point.scene():
-                point.scene().removeItem(point)
-            del point # Ensure cleanup
-        self.input_points.clear()
-        self.output_points.clear()
-        self.create_connection_points()
-        self.update_connected_wires() # Wires need to redraw
-        self.update() # Request a repaint
-    
+        self.place_pins()  # move the existing pins so their wires stay attached
+        self.update_connected_wires()
+        self.update()
+
     def get_rotation_transform(self):
         """Get the rotation transform used for this gate"""
         transform = QTransform()
@@ -611,107 +585,32 @@ class GateItem(QGraphicsItem):
         transform.translate(-self.width / 2, 0) # Back from rotation center
         return transform
 
+    def local_to_scene(self, p):
+        """Unrotated local point -> scene point."""
+        return self.mapToScene(self.get_rotation_transform().map(p))
+
     def create_connection_points(self):
         """Create input and output connection points"""
-        # Clear existing points
-        for point in self.input_points + self.output_points:
-            if point.scene():
-                point.scene().removeItem(point)
-        
-        self.input_points = []
-        self.output_points = []
-        
+        for kind, _ in self.pin_layout():
+            points = self.input_points if kind == 'input' else self.output_points
+            points.append(ConnectionPoint(self, kind, len(points), 0, 0))
+        self.place_pins()
+
+    def place_pins(self):
+        """Position the pins for the current rotation."""
         transform = self.get_rotation_transform()
-
-        input_x_offset = -12 # Was -10
-        
-        # Create input points (left side)
-        if self.num_inputs == 2:
-            y_positions_for_two_inputs = [-5.0, 5.0]
-            for i in range(self.num_inputs):
-                y_pos = y_positions_for_two_inputs[i]
-                # Apply rotation to the point position
-                original_pos = QPointF(input_x_offset, y_pos)
-                rotated_pos = transform.map(original_pos)
-                point = ConnectionPoint(self, 'input', i, rotated_pos.x(), rotated_pos.y())
-                self.input_points.append(point)
-        else:
-            input_spacing = self.height / (self.num_inputs + 1)
-            for i in range(self.num_inputs):
-                y_pos = input_spacing * (i + 1) - self.height/2
-
-                original_pos = QPointF(-10, y_pos)
-                rotated_pos = transform.map(original_pos)
-                point = ConnectionPoint(self, 'input', i, rotated_pos.x(), rotated_pos.y())
-                self.input_points.append(point)
-        
-        original_output_pos = QPointF(self.width, 0)
-        rotated_output_pos = transform.map(original_output_pos)
-        output_point = ConnectionPoint(self, 'output', 0, rotated_output_pos.x(), rotated_output_pos.y())
-        self.output_points.append(output_point)
+        for point, (_, pos) in zip(self.input_points + self.output_points, self.pin_layout()):
+            point.setPos(transform.map(pos))
 
     def boundingRect(self):
-        
-        core_rect = QRectF(0, -self.height / 2, self.width, self.height)
-        
-        min_x, max_x = core_rect.left(), core_rect.right()
-        min_y, max_y = core_rect.top(), core_rect.bottom()
-
-        # Temporarily create unrotated points to find their extent
-        temp_input_x_offset = -12
-        temp_output_x_offset = self.width
-        
-        unrotated_points_coords = []
-        if self.num_inputs == 2:
-            y_positions_for_two_inputs = [-15.0, 15.0]
-            for y_pos in y_positions_for_two_inputs:
-                unrotated_points_coords.append(QPointF(temp_input_x_offset, y_pos))
-        elif self.num_inputs == 1:
-            unrotated_points_coords.append(QPointF(temp_input_x_offset, 0))
-        else:
-            input_spacing = self.height / (self.num_inputs + 1)
-            for i in range(self.num_inputs):
-                y_pos = input_spacing * (i + 1) - self.height / 2
-                unrotated_points_coords.append(QPointF(temp_input_x_offset, y_pos))
-        unrotated_points_coords.append(QPointF(temp_output_x_offset, 0))
-
-        for p in unrotated_points_coords:
-            min_x = min(min_x, p.x())
-            max_x = max(max_x, p.x())
-            min_y = min(min_y, p.y())
-            max_y = max(max_y, p.y())
-            
-        # This is the bounding rect of the gate and its pins before rotation, relative to item's (0,0)
-        base_brect = QRectF(min_x, min_y, max_x - min_x, max_y - min_y)
-
-        # # Now, transform this base_brect by the current rotation around (self.width/2, 0)
-        # transform = QTransform()
-        # transform.translate(self.width / 2, 0) # To rotation center
-        # transform.rotate(self.angle)            # Rotate
-        # transform.translate(-self.width / 2, 0) # Back from rotation center
-        
-        transform = self.get_rotation_transform()
-
-        # Map the four corners of the base_brect and find the new min/max
-        p1 = transform.map(base_brect.topLeft())
-        p2 = transform.map(base_brect.topRight())
-        p3 = transform.map(base_brect.bottomLeft())
-        p4 = transform.map(base_brect.bottomRight())
-
-        final_min_x = min(p1.x(), p2.x(), p3.x(), p4.x())
-        final_max_x = max(p1.x(), p2.x(), p3.x(), p4.x())
-        final_min_y = min(p1.y(), p2.y(), p3.y(), p4.y())
-        final_max_y = max(p1.y(), p2.y(), p3.y(), p4.y())
-        
-        # Add a small padding for selection outlines, etc.
-        padding = 5 
-        return QRectF(final_min_x - padding, final_min_y - padding, 
-                      (final_max_x - final_min_x) + 2 * padding, 
-                      (final_max_y - final_min_y) + 2 * padding)
+        r = self.body_rect()
+        points = [p for _, p in self.pin_layout()] + [r.topLeft(), r.topRight(), r.bottomLeft(), r.bottomRight()]
+        # Padding covers pens, negation bubbles and the selection outline
+        return self.get_rotation_transform().map(QPolygonF(points)).boundingRect().adjusted(-8, -8, 8, 8)
 
     def paint(self, painter, option, widget):
         painter.setRenderHint(QPainter.Antialiasing)
-        
+
         pen = QPen(QColor(0, 0, 0), 2)
         if self.isSelected():
             pen.setColor(QColor(255, 0, 0)) # Highlight selected item
@@ -719,19 +618,19 @@ class GateItem(QGraphicsItem):
         painter.setBrush(QBrush(QColor(255, 255, 255))) # Gate body color
 
         painter.save() # Save painter state
+        painter.setTransform(self.get_rotation_transform(), True)
+        self.draw_shape(painter)
+        painter.restore() # Restore painter state (removes rotation for other items)
 
-        
-        painter.translate(self.width / 2, 0) # Move origin to rotation center
-        painter.rotate(self.angle)           # Rotate
-        painter.translate(-self.width / 2, 0) # Move origin back
-
-        # Draw gate shape based on type
+    def draw_shape(self, painter):
         if self.gate_type == "AND":
             self.draw_and_gate(painter)
         elif self.gate_type == "OR":
             self.draw_or_gate(painter)
         elif self.gate_type == "NOT":
             self.draw_not_gate(painter)
+        elif self.gate_type == "BUF":
+            self.draw_buffer_gate(painter)
         elif self.gate_type == "NAND":
             self.draw_and_gate(painter)
             self.draw_negation_circle(painter, self.width, 0) # Circle at output
@@ -743,8 +642,6 @@ class GateItem(QGraphicsItem):
         elif self.gate_type == "XNOR":
             self.draw_xor_gate(painter)
             self.draw_negation_circle(painter, self.width, 0) # Circle at output
-        
-        painter.restore() # Restore painter state (removes rotation for other items)
 
     def draw_and_gate(self, painter):
         """Draw AND gate shape"""
@@ -755,14 +652,14 @@ class GateItem(QGraphicsItem):
         path.lineTo(0, self.height/2)
         path.closeSubpath()
         painter.drawPath(path)
-    
+
     def draw_or_gate(self, painter):
         """Draw OR gate shape"""
         path = QPainterPath()
         path.moveTo(0, -self.height/2)
         path.quadTo(self.width/4, -self.height/4, self.width/4, 0) # Inner curve control point 1
         path.quadTo(self.width/4, self.height/4, 0, self.height/2)  # Inner curve control point 2
-        
+
         path.quadTo(self.width * 0.6, self.height/2 * 0.7, self.width, 0) # Top outer curve
         path.quadTo(self.width * 0.6, -self.height/2 * 0.7, 0, -self.height/2) # Bottom outer curve
         painter.drawPath(path)
@@ -770,15 +667,15 @@ class GateItem(QGraphicsItem):
     def draw_xor_gate(self, painter):
         """Draw XOR gate shape"""
         self.draw_or_gate(painter) # Draw OR shape first
-        
+
         extra_arc_path = QPainterPath()
-        
+
         arc_x_offset = -8
         extra_arc_path.moveTo(arc_x_offset, -self.height/2)
         extra_arc_path.quadTo(arc_x_offset + self.width/8, -self.height/4, arc_x_offset + self.width/8, 0)
         extra_arc_path.quadTo(arc_x_offset + self.width/8, self.height/4, arc_x_offset, self.height/2)
         painter.drawPath(extra_arc_path)
-    
+
     def draw_not_gate(self, painter):
         """Draw NOT gate shape (triangle with circle)"""
         triangle = QPolygonF([
@@ -788,73 +685,220 @@ class GateItem(QGraphicsItem):
         ])
         painter.drawPolygon(triangle)
         self.draw_negation_circle(painter, self.width - 10, 0) # Circle at output of triangle
-    
+
+    def draw_buffer_gate(self, painter):
+        """Draw buffer shape (triangle, no circle)"""
+        painter.drawPolygon(QPolygonF([
+            QPointF(0, -self.height/2 * 0.6),
+            QPointF(0, self.height/2 * 0.6),
+            QPointF(self.width, 0)
+        ]))
+
     def draw_negation_circle(self, painter, x, y):
-        
+
         circle_radius = 5
         painter.drawEllipse(QPointF(x, y), circle_radius, circle_radius)
 
     def itemChange(self, change, value):
         """Handle item changes (like position changes)"""
-        if change == QGraphicsItem.ItemPositionChange:
-            # Update connected wires when gate moves
+        if change == QGraphicsItem.ItemPositionChange and self.scene():
+            # Auto-align: a single dragged part snaps to the grid and guides (group drags keep their shape)
+            views = self.scene().views()
+            if views and hasattr(views[0], 'snap_position_to_grid') and len(self.scene().selectedItems()) <= 1:
+                value = views[0].snap_position_to_grid(value)
+        if change in (QGraphicsItem.ItemPositionChange, QGraphicsItem.ItemPositionHasChanged):
             self.update_connected_wires()
         return super().itemChange(change, value)
-    
+
     def update_connected_wires(self):
         """Update all wires connected to this gate"""
         for point in self.input_points + self.output_points:
             for wire in point.connected_wires:
                 wire.update_position()
-    
+
     def get_tikz_code(self, gate_id):
-        """Generate TikZ code for this gate"""
-        x, y = self.pos().x() / 50, -self.pos().y() / 50 # TikZ y-axis is inverted
-        
-        tikz_gates = {
-            "AND": "and gate US", "OR": "or gate US", "NOT": "not gate US",
-            "NAND": "nand gate US", "NOR": "nor gate US", "XOR": "xor gate US",
-            "XNOR": "xnor gate US"
-        }
-        gate_name = tikz_gates.get(self.gate_type, "and gate US")
-        inputs_spec = f", inputs={self.num_inputs}" if self.num_inputs > 2 else ""
-        # Add rotation to TikZ node if angle is not 0
-        angle = self.angle
-        if self.angle == 90:
-            angle = 270
-        elif self.angle == 270:
-            angle = 90
-        rotation_spec = f", rotate={angle}" if angle != 0 else ""
-        
-        return f"    \\node[{gate_name}, draw{inputs_spec}{rotation_spec}] ({gate_id}) at ({x:.2f}, {y:.2f}) {{}};"
+        """Generate TikZ code for this gate.
+
+        Placed by its output anchor at the GUI output pin and stretched so its inputs sit on the GUI input
+        pins; wires are drawn to the exact GUI pin coordinates, so the export matches the canvas.
+        """
+        name = "buffer" if self.gate_type == "BUF" else self.gate_type.lower()
+        length_cm = (self.width + 12) / PX_PER_CM - TIKZ_GATE_LENGTH_OFFSET_PT[name] / PT_PER_CM
+        rotation_spec = f", rotate={tikz_angle(self.angle)}" if self.angle else ""
+        return (f"    \\node[{name} gate US, draw, logic gate inputs={'n' * self.num_inputs}, "
+                f"minimum width={length_cm:.2f}cm, anchor=output{rotation_spec}] ({gate_id}) "
+                f"at {tikz_point(self.output_points[0].get_scene_pos())} {{}};")
+
+
+class BlockItem(GateItem):
+    """Rectangular digital block: flip-flops, multiplexers, decoders, adders."""
+
+    PITCH = 25  # pin spacing, one grid cell
+
+    def __init__(self, block_type, x, y):
+        super().__init__(block_type, x, y, len(BLOCK_SPECS[block_type][0]))
+
+    def size(self):
+        left, right = BLOCK_SPECS[self.gate_type]
+        return 80, self.PITCH * (max(len(left), len(right)) + 1)
+
+    def side_pins(self, count, x):
+        return [QPointF(x, self.PITCH * (i - (count - 1) / 2)) for i in range(count)]
+
+    def pin_layout(self):
+        left, right = BLOCK_SPECS[self.gate_type]
+        return ([('input', p) for p in self.side_pins(len(left), -20)] +
+                [('output', p) for p in self.side_pins(len(right), self.width + 20)])
+
+    def labeled_pins(self):
+        """(pin position, body edge point, label, is_input) for every pin."""
+        left, right = BLOCK_SPECS[self.gate_type]
+        for (kind, p), label in zip(self.pin_layout(), left + right):
+            edge_x = 0 if kind == 'input' else self.width
+            yield p, QPointF(edge_x, p.y()), label, kind == 'input'
+
+    def clock_triangle(self, edge):
+        return [QPointF(edge.x(), edge.y() - 6), QPointF(edge.x() + 8, edge.y()), QPointF(edge.x(), edge.y() + 6)]
+
+    def draw_shape(self, painter):
+        painter.drawRect(self.body_rect())
+        painter.setFont(QFont("Arial", 8))
+        top = -self.height / 2
+        painter.drawText(QRectF(0, top + 1, self.width, 14), Qt.AlignHCenter | Qt.AlignTop, self.gate_type)
+        for p, edge, label, is_input in self.labeled_pins():
+            painter.drawLine(p, edge)
+            if label == "CLK":
+                painter.drawPolyline(QPolygonF(self.clock_triangle(edge)))
+            elif is_input:
+                painter.drawText(QRectF(4, p.y() - 8, self.width / 2 - 4, 16), Qt.AlignLeft | Qt.AlignVCenter, label)
+            else:
+                painter.drawText(QRectF(self.width / 2, p.y() - 8, self.width / 2 - 4, 16), Qt.AlignRight | Qt.AlignVCenter, label)
+
+    def get_tikz_code(self, block_id):
+        rot = tikz_angle(self.angle)
+        r = self.body_rect()
+        lines = [f"    \\node[draw, minimum width={r.width() / PX_PER_CM:.2f}cm, "
+                 f"minimum height={r.height() / PX_PER_CM:.2f}cm, rotate={rot}] ({block_id}) "
+                 f"at {tikz_point(self.local_to_scene(r.center()))} {{}};",
+                 f"    \\node[font=\\scriptsize, anchor=north, rotate={rot}] at "
+                 f"{tikz_point(self.local_to_scene(QPointF(r.center().x(), r.top())))} {{{self.gate_type}}};"]
+        for p, edge, label, is_input in self.labeled_pins():
+            lines.append(f"    \\draw {tikz_point(self.local_to_scene(p))} -- {tikz_point(self.local_to_scene(edge))};")
+            if label == "CLK":
+                lines.append("    \\draw " + " -- ".join(tikz_point(self.local_to_scene(q)) for q in self.clock_triangle(edge)) + ";")
+            else:
+                anchor, dx = ("west", 3) if is_input else ("east", -3)
+                lines.append(f"    \\node[font=\\scriptsize, anchor={anchor}, rotate={rot}] at "
+                             f"{tikz_point(self.local_to_scene(edge + QPointF(dx, 0)))} {{{tikz_label(label)}}};")
+        return "\n".join(lines)
+
+
+class TerminalItem(GateItem):
+    """Labelled circuit input (one output pin) or output (one input pin). Double-click to rename."""
+
+    def __init__(self, terminal_type, x, y, label):
+        super().__init__(terminal_type, x, y, 0 if terminal_type == "INPUT" else 1)
+        self.label = label
+
+    def size(self):
+        return 50, 20
+
+    def pin_layout(self):
+        if self.gate_type == "INPUT":
+            return [('output', QPointF(self.width, 0))]
+        return [('input', QPointF(0, 0))]
+
+    def lead(self):
+        """Wire stub (from, to) and the label anchor point/alignment, in local coordinates."""
+        if self.gate_type == "INPUT":
+            return QPointF(30, 0), QPointF(self.width, 0)
+        return QPointF(0, 0), QPointF(20, 0)
+
+    def draw_shape(self, painter):
+        a, b = self.lead()
+        painter.drawLine(a, b)
+        painter.setFont(QFont("Arial", 9))
+        if self.gate_type == "INPUT":
+            painter.drawText(QRectF(0, -10, 28, 20), Qt.AlignRight | Qt.AlignVCenter, self.label)
+        else:
+            painter.drawText(QRectF(22, -10, 28, 20), Qt.AlignLeft | Qt.AlignVCenter, self.label)
+
+    def mouseDoubleClickEvent(self, event):
+        text, ok = QInputDialog.getText(None, "Rename", "Label:", text=self.label)
+        if ok:
+            self.label = text
+            self.update()
+
+    def get_tikz_code(self, terminal_id):
+        a, b = self.lead()
+        rot = tikz_angle(self.angle)
+        if self.gate_type == "INPUT":
+            anchor, at = "east", a
+        else:
+            anchor, at = "west", b
+        return (f"    \\draw {tikz_point(self.local_to_scene(a))} -- {tikz_point(self.local_to_scene(b))};\n"
+                f"    \\node[anchor={anchor}, rotate={rot}] ({terminal_id}) at "
+                f"{tikz_point(self.local_to_scene(at))} {{{self.label}}};")
+
+
+class TextItem(QGraphicsTextItem):
+    """Free text label. Double-click to edit; exported as a TikZ node (LaTeX allowed)."""
+
+    def __init__(self, text, pos):
+        super().__init__(text)
+        self.setPos(pos)
+        self.setFlag(QGraphicsItem.ItemIsMovable, True)
+        self.setFlag(QGraphicsItem.ItemIsSelectable, True)
+
+    def is_editing(self):
+        return bool(self.textInteractionFlags() & Qt.TextEditorInteraction)
+
+    def start_editing(self):
+        self.setTextInteractionFlags(Qt.TextEditorInteraction)
+        self.setFocus()
+        cursor = self.textCursor()
+        cursor.select(cursor.Document)
+        self.setTextCursor(cursor)
+
+    def mouseDoubleClickEvent(self, event):
+        self.start_editing()
+        super().mouseDoubleClickEvent(event)
+
+    def focusOutEvent(self, event):
+        self.setTextInteractionFlags(Qt.NoTextInteraction)
+        super().focusOutEvent(event)
+
+    def get_tikz_code(self):
+        text = self.toPlainText().replace("\n", r" \\ ")
+        return f"    \\node[align=center] at {tikz_point(self.mapToScene(self.boundingRect().center()))} {{{text}}};"
 
 
 class WireItem(QGraphicsItem):
     """Enhanced wire item with better connection handling"""
-    
+
     def __init__(self, start_point, end_point):
         super().__init__()
-        self.start_connection = start_point 
-        self.end_connection = end_point     
+        self.start_connection = start_point
+        self.end_connection = end_point
         self.setFlag(QGraphicsItem.ItemIsSelectable, True)
-        
+
         # Wire appearance
         self.wire_width = 2
         self.selected_width = 3
-        
+
         # Register with connection points
         if start_point:
             start_point.add_wire(self)
         if end_point:
             end_point.add_wire(self)
-    
+
     def boundingRect(self):
         if not (self.start_connection and self.end_connection):
             return QRectF()
-        
+
         start_pos = self.start_connection.get_scene_pos()
         end_pos = self.end_connection.get_scene_pos()
-        
+
         local_start_pos = self.mapFromScene(start_pos)
         local_end_pos = self.mapFromScene(end_pos)
 
@@ -865,7 +909,7 @@ class WireItem(QGraphicsItem):
     def paint(self, painter, option, widget):
         if not (self.start_connection and self.end_connection):
             return
-            
+
         # Get scene positions from connection points
         start_pos_scene = self.start_connection.get_scene_pos()
         end_pos_scene = self.end_connection.get_scene_pos()
@@ -873,12 +917,12 @@ class WireItem(QGraphicsItem):
         # Map to local coordinates for drawing
         start_pos_local = self.mapFromScene(start_pos_scene)
         end_pos_local = self.mapFromScene(end_pos_scene)
-        
+
         # Set pen based on selection state
         width = self.selected_width if self.isSelected() else self.wire_width
         pen = QPen(QColor(255, 0, 0) if self.isSelected() else QColor(0, 0, 0), width)
         painter.setPen(pen)
-        
+
         # Draw the wire with antialiasing
         painter.setRenderHint(QPainter.Antialiasing)
         painter.drawLine(start_pos_local, end_pos_local)
@@ -887,15 +931,13 @@ class WireItem(QGraphicsItem):
         """Define the shape for better mouse interaction"""
         if not (self.start_connection and self.end_connection):
             return QPainterPath()
-        
+
         start_pos_scene = self.start_connection.get_scene_pos()
         end_pos_scene = self.end_connection.get_scene_pos()
 
         start_pos_local = self.mapFromScene(start_pos_scene)
         end_pos_local = self.mapFromScene(end_pos_scene)
-        
-        path = QPainterPath()
-        
+
         stroker = QPainterPathStroker()
         stroker.setWidth(max(10, self.wire_width + 5)) # Make selection area a bit wider than the wire
         stroker.setCapStyle(Qt.RoundCap) # Makes ends easier to click
@@ -903,34 +945,34 @@ class WireItem(QGraphicsItem):
         line_path = QPainterPath()
         line_path.moveTo(start_pos_local)
         line_path.lineTo(end_pos_local)
-        
+
         return stroker.createStroke(line_path)
 
     def update_position(self):
         """Update wire position when connected gates move"""
         self.prepareGeometryChange() # Important for QGraphicsItem when geometry changes
-        if self.scene():
-            self.scene().update(self.sceneBoundingRect()) # Update the region of the scene this wire occupies
         self.update() # Request repaint of the item itself
-    
-    def get_tikz_code(self, start_ref, end_ref):
-        """Generate TikZ code for this wire"""
-        return f"    \\draw ({start_ref}) -- ({end_ref});"
+
+    def get_tikz_code(self):
+        """Generate TikZ code for this wire (exact canvas coordinates)"""
+        start = tikz_point(self.start_connection.get_scene_pos())
+        end = tikz_point(self.end_connection.get_scene_pos())
+        return f"    \\draw {start} -- {end};"
 
 
 class PreviewWire(QGraphicsItem):
     """Temporary wire shown while connecting"""
-    
+
     def __init__(self, start_point, mouse_pos):
         super().__init__()
         self.start_point = start_point
         self.end_pos = mouse_pos # This is in scene coordinates
         self.setZValue(-1)  # Draw behind other items
-    
+
     def boundingRect(self):
         if not self.start_point:
             return QRectF()
-        
+
         start_pos_scene = self.start_point.get_scene_pos()
         local_start = self.mapFromScene(start_pos_scene)
         local_end = self.mapFromScene(self.end_pos)
@@ -940,20 +982,20 @@ class PreviewWire(QGraphicsItem):
     def paint(self, painter, option, widget):
         if not self.start_point:
             return
-        
+
         start_pos_scene = self.start_point.get_scene_pos()
         end_pos_scene = self.end_pos # Already in scene coordinates
 
         # Map to local for drawing
         start_pos_local = self.mapFromScene(start_pos_scene)
         end_pos_local = self.mapFromScene(end_pos_scene)
-        
+
         # Draw dashed preview line
         pen = QPen(QColor(100, 100, 100), 2, Qt.DashLine)
         painter.setPen(pen)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.drawLine(start_pos_local, end_pos_local)
-    
+
     def update_end_pos(self, scene_pos): # scene_pos is the new mouse position in scene coords
         """Update the end position of the preview wire"""
         self.prepareGeometryChange()
@@ -981,7 +1023,7 @@ class CanvasWithRulers(QWidget):
         h_ruler, v_ruler = self.canvas.ruler_manager.get_rulers()
         
         # Create corner widget (top-left corner)
-        corner = QFrame()
+        self.corner = corner = QFrame()
         corner.setFixedSize(25, 25)
         corner.setStyleSheet("background-color: #f0f0f0; border: 1px solid #999;")
         
@@ -999,7 +1041,7 @@ class CanvasWithRulers(QWidget):
         self.canvas.ruler_manager.rulers_toggled.connect(self.on_rulers_toggled)
     
     def on_rulers_toggled(self, visible):
-        pass
+        self.corner.setVisible(visible)
 
 class ToolPanel(QWidget):
     """Tool panel with gate selection and properties, now using QToolBox."""
@@ -1021,8 +1063,7 @@ class ToolPanel(QWidget):
         gates_page = QWidget()
         gates_layout = QVBoxLayout(gates_page)
 
-        gate_types = ["AND", "OR", "NOT", "NAND", "NOR", "XOR", "XNOR"]
-        for gate in gate_types:
+        for gate in GATE_TYPES:
             btn = QPushButton(gate)
             
             btn.clicked.connect(lambda checked, g=gate: self.tool_selected.emit(g))
@@ -1030,6 +1071,15 @@ class ToolPanel(QWidget):
 
         gates_layout.addStretch()
         self.tool_box.addItem(gates_page, "Logic Gates")
+
+        digital_page = QWidget()
+        digital_layout = QVBoxLayout(digital_page)
+        for component in TERMINAL_TYPES + list(BLOCK_SPECS):
+            btn = QPushButton(component)
+            btn.clicked.connect(lambda checked, c=component: self.tool_selected.emit(c))
+            digital_layout.addWidget(btn)
+        digital_layout.addStretch()
+        self.tool_box.addItem(digital_page, "Digital Components")
 
         circuits_page = QWidget()
         circuits_layout = QVBoxLayout(circuits_page)
@@ -1187,6 +1237,7 @@ class LaTeXCircuitDesigner(QMainWindow):
     def setup_connections(self):
         """Setup signal connections"""
         self.tool_panel.tool_selected.connect(self.canvas.set_tool)
+        self.canvas.tool_panel = self.tool_panel
         self.code_viewer.export_pdf_requested = self.export_pdf
         # Connect the new rotate action if it exists on the toolbar
         if hasattr(self.main_toolbar, 'rotate_action'):
@@ -1212,6 +1263,8 @@ class LaTeXCircuitDesigner(QMainWindow):
 
     def new_circuit(self):
         """Create a new circuit"""
+        self.canvas.cancel_connection()
+        self.canvas.clear_guides()
         self.canvas.scene.clear()
         self.update_code()
         
@@ -1264,6 +1317,9 @@ class LaTeXCircuitDesigner(QMainWindow):
                 QMessageBox.critical(self, "Error", f"Failed to export document: {str(e)}")
                 
     def delete_selected(self):
+        focus = self.canvas.scene.focusItem()
+        if isinstance(focus, TextItem) and focus.is_editing():
+            return  # the key belongs to the text being edited
         selected_items = self.canvas.scene.selectedItems()
         for item in selected_items:
             # If item is a GateItem, also remove its connection points

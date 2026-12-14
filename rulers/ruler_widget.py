@@ -44,11 +44,11 @@ class BaseRuler(QWidget):
         
     def world_to_widget(self, world_pos):
         """Convert world coordinate to widget coordinate"""
-        return (world_pos + self.offset) * self.scale
+        return (world_pos - self.offset) * self.scale
         
     def widget_to_world(self, widget_pos):
         """Convert widget coordinate to world coordinate"""
-        return widget_pos / self.scale - self.offset
+        return widget_pos / self.scale + self.offset
 
 
 class HorizontalRuler(BaseRuler):
@@ -84,7 +84,7 @@ class HorizontalRuler(BaseRuler):
         pixel_spacing = nice_spacing * self.scale
         
         # Calculate starting position
-        start_world = -self.offset
+        start_world = self.offset
         start_tick = math.floor(start_world / nice_spacing) * nice_spacing
         
         painter.setPen(QPen(self.minor_tick_color, 1))
@@ -159,7 +159,7 @@ class VerticalRuler(BaseRuler):
         pixel_spacing = nice_spacing * self.scale
         
         # Calculate starting position
-        start_world = -self.offset
+        start_world = self.offset
         start_tick = math.floor(start_world / nice_spacing) * nice_spacing
         
         painter.setPen(QPen(self.minor_tick_color, 1))

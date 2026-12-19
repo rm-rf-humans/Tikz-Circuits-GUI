@@ -14,6 +14,8 @@ from PyQt5.QtGui import QPen, QBrush, QColor, QFont, QPainter, QPixmap, QPolygon
 from pylatex import Document, Command, NoEscape
 
 
+import theme
+from theme import shade
 from rulers import RulerManager
 from toolbar.app_toolbar import HorizontalActionsToolbar
 from logic.router import route, segment_hits
@@ -160,7 +162,7 @@ class CircuitCanvas(QGraphicsView):
     def drawBackground(self, painter, rect):
         """Draw grid background"""
         if self.show_grid:
-            painter.setPen(QPen(QColor(200, 200, 200), 0.5))
+            painter.setPen(QPen(shade(0.2), 0.5))
 
             # Draw vertical lines
             left = int(rect.left()) - (int(rect.left()) % self.grid_size)
@@ -706,6 +708,13 @@ class CircuitCanvas(QGraphicsView):
             return True
         return super().viewportEvent(event)
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.PaletteChange:  # labels keep their own colour, all else is painted fresh
+            for item in self.scene.items():
+                if isinstance(item, TextItem):
+                    item.setDefaultTextColor(shade(1))
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.ruler_manager.update_rulers()
@@ -764,7 +773,7 @@ class CircuitCanvas(QGraphicsView):
 
     def drawForeground(self, painter, rect):
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(QColor(0, 0, 0)))
+        painter.setBrush(QBrush(shade(1)))
         for x, y in self.net_dots():
             painter.drawEllipse(QPointF(x, y), 4, 4)
 
@@ -829,16 +838,19 @@ class WirePoint(QGraphicsEllipseItem):
 
     def __init__(self, radius):
         super().__init__(-radius, -radius, 2 * radius, 2 * radius)
-        self.setPen(QPen(QColor(100, 100, 100), 1))
-        self.setBrush(QBrush(QColor(200, 200, 200)))
         self.connected_wires = []
-        self.highlighted = False
+        self.highlight = None
 
     def set_highlight(self, color):
         """Enlarge and colour the point while the mouse would grab it; None to reset."""
-        self.highlighted = color is not None
+        self.highlight = color
         self.setScale(2 if color else 1)
-        self.setBrush(QBrush(color or QColor(200, 200, 200)))
+        self.update()
+
+    def paint(self, painter, option, widget):
+        painter.setPen(QPen(QColor(255, 0, 0) if self.isSelected() else shade(0.6), 1))
+        painter.setBrush(QBrush(self.highlight or shade(0.2)))
+        painter.drawEllipse(self.rect())
 
     def get_scene_pos(self):
         return self.mapToScene(QPointF(0, 0))
@@ -875,7 +887,7 @@ class JunctionPoint(WirePoint):
 
     def paint(self, painter, option, widget):
         # a plain corner is just part of the wire until you point at it
-        if len(self.connected_wires) < 2 or self.highlighted or self.isSelected():
+        if len(self.connected_wires) < 2 or self.highlight or self.isSelected():
             super().paint(painter, option, widget)
 
     def itemChange(self, change, value):
@@ -1008,11 +1020,11 @@ class GateItem(QGraphicsItem):
     def paint(self, painter, option, widget):
         painter.setRenderHint(QPainter.Antialiasing)
 
-        pen = QPen(QColor(0, 0, 0), 2)
+        pen = QPen(shade(1), 2)
         if self.isSelected():
             pen.setColor(QColor(255, 0, 0)) # Highlight selected item
         painter.setPen(pen)
-        painter.setBrush(QBrush(QColor(255, 255, 255))) # Gate body color
+        painter.setBrush(QBrush(shade(0))) # Gate body color
 
         painter.save() # Save painter state
         painter.setTransform(self.get_rotation_transform(), True)
@@ -1251,6 +1263,7 @@ class TextItem(QGraphicsTextItem):
 
     def __init__(self, text, pos):
         super().__init__(text)
+        self.setDefaultTextColor(shade(1))
         self.setPos(pos)
         self.setFlag(QGraphicsItem.ItemIsMovable, True)
         self.setFlag(QGraphicsItem.ItemIsSelectable, True)
@@ -1324,7 +1337,7 @@ class WireItem(QGraphicsItem):
     def paint(self, painter, option, widget):
         # Set pen based on selection state
         width = self.selected_width if self.isSelected() else self.wire_width
-        painter.setPen(QPen(QColor(255, 0, 0) if self.isSelected() else QColor(0, 0, 0), width))
+        painter.setPen(QPen(QColor(255, 0, 0) if self.isSelected() else shade(1), width))
         painter.drawPolyline(polyline(self.points))
 
     def shape(self):
@@ -1359,7 +1372,7 @@ class PreviewWire(QGraphicsItem):
         return polyline(self.points).boundingRect().adjusted(-2, -2, 2, 2)
 
     def paint(self, painter, option, widget):
-        painter.setPen(QPen(QColor(100, 100, 100), 2, Qt.DashLine))
+        painter.setPen(QPen(shade(0.6), 2, Qt.DashLine))
         painter.drawPolyline(polyline(self.points))
 
 
@@ -1385,7 +1398,6 @@ class CanvasWithRulers(QWidget):
         # Create corner widget (top-left corner)
         self.corner = corner = QFrame()
         corner.setFixedSize(25, 25)
-        corner.setStyleSheet("background-color: #f0f0f0; border: 1px solid #999;")
 
         # Add widgets to grid layout
         layout.addWidget(corner, 0, 0)          # Top-left corner
@@ -1534,11 +1546,18 @@ class LaTeXCircuitDesigner(QMainWindow):
 
     def __init__(self):
         super().__init__()
+        dark = theme.start_dark()
+        theme.apply(dark)
         self.shown_code = None
         self.main_toolbar = HorizontalActionsToolbar(self)
         self.setup_ui()
         self.setup_menu()
         self.setup_connections()
+        self.main_toolbar.dark_action.setChecked(dark)
+
+    def set_dark(self, dark):
+        theme.apply(dark)
+        theme.settings().setValue("dark", dark)
 
     def setup_ui(self):
         self.setWindowTitle("LaTeX Circuit Designer")

@@ -70,6 +70,14 @@ class HorizontalActionsToolbar(QToolBar):
         self.rotate_action.setShortcut('Ctrl+R')
         self.addAction(self.rotate_action)
 
+        self.addSeparator()
+
+        self.dark_action = QAction("Dark Mode", self.parent_window)
+        self.dark_action.setCheckable(True)
+        self.dark_action.setShortcut('Ctrl+Shift+D')
+        self.dark_action.triggered.connect(lambda checked: self.parent_window.set_dark(checked))
+        self.addAction(self.dark_action)
+
         # Menu-only actions (Edit menu)
         self.undo_action = self._menu_action("Undo", QKeySequence.Undo, lambda: self.parent_window.canvas.undo())
         self.redo_action = self._menu_action("Redo", QKeySequence.Redo, lambda: self.parent_window.canvas.redo())

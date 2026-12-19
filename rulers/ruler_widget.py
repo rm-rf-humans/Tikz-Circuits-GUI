@@ -1,7 +1,9 @@
 import math
 from PyQt5.QtWidgets import QWidget
-from PyQt5.QtCore import Qt, QPointF, pyqtSignal
-from PyQt5.QtGui import QPainter, QPen, QColor, QFont, QFontMetrics
+from PyQt5.QtCore import Qt, QEvent, QPointF, pyqtSignal
+from PyQt5.QtGui import QPainter, QPen, QFont, QFontMetrics
+
+from theme import shade
 
 
 class BaseRuler(QWidget):
@@ -18,15 +20,24 @@ class BaseRuler(QWidget):
         self.unit = "px"  # Could be extended to support different units
         
         # Appearance
-        self.bg_color = QColor(240, 240, 240)
-        self.text_color = QColor(60, 60, 60)
-        self.major_tick_color = QColor(100, 100, 100)
-        self.minor_tick_color = QColor(180, 180, 180)
+        self.load_colors()
         
         # Font
         self.font = QFont("Arial", 8)
         self.font_metrics = QFontMetrics(self.font)
         
+    def load_colors(self):
+        self.bg_color = shade(0.06)
+        self.text_color = shade(0.76)
+        self.major_tick_color = shade(0.6)
+        self.minor_tick_color = shade(0.3)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.PaletteChange:
+            self.load_colors()
+            self.update()
+
     def set_scale(self, scale):
         """Set the zoom scale"""
         self.scale = scale

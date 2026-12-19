@@ -234,6 +234,16 @@ guide.setPos(30, 50)
 assert guide.get_position() == 130 and guide.pos().y() == 0
 assert c.snap_position_to_grid(QPointF(128, 0)) == QPointF(130, 0)
 
+# Dark and light mode: ink must contrast with the canvas, labels included, and the export stay the same
+code = c.get_all_tikz_code()
+for dark in (True, False):
+    g.theme.apply(dark)
+    app.processEvents()
+    assert (g.shade(0).lightness() < 60) == dark and abs(g.shade(0).lightness() - g.shade(1).lightness()) > 150
+    assert label.defaultTextColor() == g.shade(1)
+    assert vp.grab().toImage().pixelColor(3, 3).lightness() < 100 if dark else True
+assert c.get_all_tikz_code() == code
+
 # Export
 code = c.get_all_tikz_code()
 assert "\\begin{tikzpicture}" in c.generate_complete_document().dumps() and "{Ra}" in code

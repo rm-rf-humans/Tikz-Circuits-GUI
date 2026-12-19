@@ -51,6 +51,7 @@ Single keys work while the canvas has focus (click it once).
 | Zoom in / out        | `Ctrl + Wheel`, trackpad pinch, `Ctrl + =` / `Ctrl + -` |
 | Reset zoom           | `Ctrl + 0`           |
 | Toggle grid display  | `G`                  |
+| Dark / light mode    | `Ctrl + Shift + D`   |
 | Toggle rulers        | `Shift + R`          |
 | Add guide line       | Click a ruler (drag to move, right-click to remove) |
 | Rename input/output, edit text | Double-click it |

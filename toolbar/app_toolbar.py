@@ -73,6 +73,10 @@ class HorizontalActionsToolbar(QToolBar):
         # Menu-only actions (Edit menu)
         self.undo_action = self._menu_action("Undo", QKeySequence.Undo, lambda: self.parent_window.canvas.undo())
         self.redo_action = self._menu_action("Redo", QKeySequence.Redo, lambda: self.parent_window.canvas.redo())
+        self.select_all_action = self._menu_action("Select All", QKeySequence.SelectAll,
+                                                   lambda: self.parent_window.canvas.select_all())
+        self.duplicate_action = self._menu_action("Duplicate", 'Ctrl+D',
+                                                  lambda: self.parent_window.canvas.duplicate_selected())
 
     def _menu_action(self, text, shortcut, slot):
         action = QAction(text, self.parent_window)

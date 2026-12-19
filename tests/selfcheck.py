@@ -143,6 +143,10 @@ and1.setSelected(True)
 for _ in range(4):
     key(Qt.Key_R)
     check_wires()
+key(Qt.Key_Up)
+assert g.xy(and1.pos()) == (-75, 50)
+check_wires()
+
 # A part dropped onto a wire makes the wire go around it
 c.set_tool("select")
 wire = [w for w in all_of(g.WireItem) if w.end_connection is n1.input_points[0]][0]
@@ -186,6 +190,12 @@ win.main_toolbar.undo_action.trigger()
 assert c.get_state() == before
 win.main_toolbar.redo_action.trigger()
 assert c.get_state() == after
+
+# Duplicate keeps the wiring between the copied parts
+n_parts, n_wires = len(all_of(g.GateItem)), len(all_of(g.WireItem))
+win.main_toolbar.select_all_action.trigger()
+win.main_toolbar.duplicate_action.trigger()
+assert len(all_of(g.GateItem)) == 2 * n_parts and len(all_of(g.WireItem)) == 2 * n_wires
 
 # Double-click in empty space ends a wire there
 win.new_circuit()

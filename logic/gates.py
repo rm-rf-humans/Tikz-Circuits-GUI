@@ -208,7 +208,7 @@ class CircuitCanvas(QGraphicsView):
         if self.connecting:
             hint = "Click a pin or wire to connect  |  click empty space to add a corner  |  double-click to end here  |  Esc to cancel"
         elif self.current_tool == "select":
-            hint = "Drag from any pin to draw a wire  |  double-click a wire to branch from it  |  R rotates"
+            hint = "Drag from any pin to draw a wire  |  double-click a wire to branch from it  |  R rotates, arrow keys nudge"
         elif self.current_tool == "wire":
             hint = "Click a pin or a wire to start  |  Esc to stop"
         else:
@@ -461,6 +461,7 @@ class CircuitCanvas(QGraphicsView):
 
         key = event.key()
         shift = bool(event.modifiers() & Qt.ShiftModifier)
+        arrows = {Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0), Qt.Key_Up: (0, -1), Qt.Key_Down: (0, 1)}
         if event.modifiers() & Qt.ControlModifier:
             if key in (Qt.Key_Plus, Qt.Key_Equal):
                 self.zoom(1.25)
@@ -480,6 +481,8 @@ class CircuitCanvas(QGraphicsView):
             self.toggle_rulers() if shift else self.rotate_selected()
         elif key == Qt.Key_G:
             self.toggle_grid_display()
+        elif key in arrows and self.scene.selectedItems():
+            self.nudge_selected(*arrows[key])
         else:
             super().keyPressEvent(event)
 
@@ -525,6 +528,24 @@ class CircuitCanvas(QGraphicsView):
             self.commit()
         else:
             self.message.emit("Select a part first, then press R to rotate it.")
+
+    def nudge_selected(self, dx, dy):
+        for item in self.scene.selectedItems():
+            if isinstance(item, (GateItem, JunctionPoint, TextItem)):
+                item.setPos(item.pos() + QPointF(dx, dy) * self.grid_size)
+        self.commit()
+
+    def select_all(self):
+        for item in self.scene.items():
+            if isinstance(item, (GateItem, WireItem, JunctionPoint, TextItem)):
+                item.setSelected(True)
+
+    def duplicate_selected(self):
+        state = self.get_state(self.scene.selectedItems())
+        if any(state.values()):
+            self.scene.clearSelection()
+            self.add_state(state, offset=2 * self.grid_size, select=True)
+            self.commit()
 
     def delete_selected(self):
         self.cancel_connection()
@@ -1568,6 +1589,8 @@ class LaTeXCircuitDesigner(QMainWindow):
             edit_menu.addAction(self.main_toolbar.undo_action)
             edit_menu.addAction(self.main_toolbar.redo_action)
             edit_menu.addSeparator()
+            edit_menu.addAction(self.main_toolbar.select_all_action)
+            edit_menu.addAction(self.main_toolbar.duplicate_action)
             edit_menu.addAction(self.main_toolbar.delete_action)
             if hasattr(self.main_toolbar, 'rotate_action'): # Add rotate action to menu
                 edit_menu.addAction(self.main_toolbar.rotate_action)

@@ -17,6 +17,7 @@ win.show()
 app.processEvents()
 c = win.canvas
 vp = c.viewport()
+c.set_gate_style("US")  # whatever the saved preference is
 
 
 def view(p):
@@ -156,7 +157,7 @@ place("OR", 0, 250)
 check_wires()
 
 # Branch: double-click a wire, then a pin; end a wire on a wire
-c.load_state({"parts": [], "dots": [], "texts": [], "wires": []})
+win.new_circuit()
 src, n1 = place("INPUT", -200, 0), place("NOT", 200, 0)
 or1 = place("OR", 200, 150)
 drag(src.output_points[0].get_scene_pos(), n1.input_points[0].get_scene_pos())
@@ -270,6 +271,31 @@ assert pin.math() and pin.width == 50
 assert g.make_component("OUTPUT", 0, 0, label="a long plain name").width > 60
 c.set_tool("select")
 
+# Gate styles: pins and wires stay, undo restores, new gates follow, the export uses the right shapes
+win.new_circuit()
+c.set_gate_style("US")
+for n, kind in enumerate(g.GATE_TYPES):
+    place(kind, -300 + 150 * (n % 4), 150 * (n // 4) - 100)
+for a, b in (("AND", "OR"), ("OR", "NOT"), ("XOR", "XNOR")):
+    drag(part(a).output_points[0].get_scene_pos(), part(b).input_points[0].get_scene_pos())
+pins = {p: g.xy(p.get_scene_pos()) for i in all_of(g.GateItem) for p in i.input_points + i.output_points}
+us_code = c.get_all_tikz_code()
+for style in ("IEC", "CDH"):
+    c.set_gate_style(style)
+    assert all(g.xy(p.get_scene_pos()) == where for p, where in pins.items())
+    check_wires()
+    assert win.tool_panel.style_combo.currentData() == style
+code = c.get_all_tikz_code()
+assert "nand gate CDH" in code and "nor gate US" in code
+win.main_toolbar.undo_action.trigger()
+code = c.get_all_tikz_code()
+assert c.gate_style == win.tool_panel.style_combo.currentData() == "IEC" and code.count("gate IEC, draw, logic") == 8 and "gate US" not in code
+place("AND", 300, 200)
+assert c.get_all_tikz_code().count("gate IEC") == 9
+win.main_toolbar.undo_action.trigger()
+win.main_toolbar.undo_action.trigger()
+assert c.gate_style == "US" and c.get_all_tikz_code() == us_code
+
 # Zoom (clamped), rulers and guides
 c.zoom(2)
 c.zoom(10)
@@ -284,6 +310,8 @@ assert guide.get_position() == 130 and guide.pos().y() == 0
 assert c.snap_position_to_grid(QPointF(128, 0)) == QPointF(130, 0)
 
 # Dark and light mode: ink must contrast with the canvas, labels included, and the export stay the same
+label = g.TextItem(source, QPointF(0, 250))
+c.scene.addItem(label)
 code = c.get_all_tikz_code()
 for dark in (True, False):
     g.theme.apply(dark)
@@ -297,7 +325,7 @@ assert c.get_all_tikz_code() == code
 code = c.get_all_tikz_code()
 assert "\\begin{tikzpicture}" in c.generate_complete_document().dumps() and source in code
 win.new_circuit()
-assert not any(c.get_state().values())
+assert not c.get_state()["parts"] and not c.get_state()["wires"]
 win.main_toolbar.undo_action.trigger()
-assert any(c.get_state().values()), "New must be undoable"
+assert c.get_state()["parts"] or c.get_state()["texts"], "New must be undoable"
 print("selfcheck ok")

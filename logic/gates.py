@@ -26,6 +26,10 @@ PT_PER_CM = 28.4528
 
 GATE_TYPES = ["AND", "OR", "NOT", "NAND", "NOR", "XOR", "XNOR", "BUF"]
 TERMINAL_TYPES = ["INPUT", "OUTPUT"]
+# Style -> name in the panel. All gates of a circuit share one style; pins are the same in each.
+GATE_STYLES = {"US": "US (ANSI)", "IEC": "IEC (EU)", "CDH": "CDH"}
+IEC_SYMBOLS = {"AND": "&", "NAND": "&", "OR": "\u22651", "NOR": "\u22651", "XOR": "=1", "XNOR": "=1", "NOT": "1", "BUF": "1"}
+TIKZ_LIBRARIES = "positioning, shapes.gates.logic.US, shapes.gates.logic.IEC, calc"
 # Block name -> (left/input pin labels, right/output pin labels). "CLK" is drawn as a clock triangle.
 BLOCK_SPECS = {
     "D FF": (["D", "CLK"], ["Q", "Q'"]),
@@ -119,6 +123,7 @@ class CircuitCanvas(QGraphicsView):
 
     message = pyqtSignal(str)       # hint or problem for the status bar
     tool_changed = pyqtSignal(str)
+    style_changed = pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
@@ -156,6 +161,7 @@ class CircuitCanvas(QGraphicsView):
         self.ruler_manager = RulerManager(self)
         self.rulers_enabled = True
 
+        self.gate_style = "US"
         self.loading = False
         self.history = [self.get_state()]
         self.history_index = 0
@@ -522,7 +528,19 @@ class CircuitCanvas(QGraphicsView):
             label = self.tool_panel.value_edit.text().strip()
         if self.current_tool in TERMINAL_TYPES and not label:
             label = self.next_terminal_label(self.current_tool)
-        self.scene.addItem(make_component(self.current_tool, pos.x(), pos.y(), inputs, label))
+        part = make_component(self.current_tool, pos.x(), pos.y(), inputs, label)
+        part.set_style(self.gate_style)
+        self.scene.addItem(part)
+
+    def set_gate_style(self, style):
+        """Redraw all gates in another style; wires stay attached."""
+        self.cancel_connection()
+        self.gate_style = style
+        for item in self.scene.items():
+            if isinstance(item, GateItem):
+                item.set_style(style)
+        self.style_changed.emit(style)
+        self.commit()
 
     def next_terminal_label(self, terminal_type):
         """First unused label: A, B, C... for inputs, F, F1, F2... for outputs."""
@@ -607,7 +625,9 @@ class CircuitCanvas(QGraphicsView):
         for n, part in enumerate(parts):
             refs.update({p: ("in", n, p.index) for p in part.input_points})
             refs.update({p: ("out", n, p.index) for p in part.output_points})
+        state = {} if items is not None else {"style": self.gate_style}
         return {
+            **state,
             "parts": [(p.gate_type, *xy(p.pos()), p.angle, p.num_inputs, getattr(p, "label", "")) for p in parts],
             "dots": [xy(d.pos()) for d in dots],
             "texts": [(t.toPlainText(), *xy(t.pos())) for t in chosen if isinstance(t, TextItem)],
@@ -620,6 +640,7 @@ class CircuitCanvas(QGraphicsView):
         parts, dots, added = [], [], []
         for kind, x, y, angle, inputs, label in state["parts"]:
             part = make_component(kind, x + offset, y + offset, inputs, label)
+            part.set_style(self.gate_style)
             for _ in range(angle // 90):
                 part.rotate_gate()
             parts.append(part)
@@ -644,6 +665,8 @@ class CircuitCanvas(QGraphicsView):
         for item in self.scene.items():
             if isinstance(item, (GateItem, WireItem, JunctionPoint, TextItem)):
                 self.scene.removeItem(item)
+        self.gate_style = state["style"]
+        self.style_changed.emit(self.gate_style)
         self.add_state(state)
         self.loading = False
 
@@ -830,7 +853,7 @@ class CircuitCanvas(QGraphicsView):
         """Generate TikZ code for all items in the scene"""
         tikz_code = []
         tikz_code.append("\\documentclass[tikz, border=15pt]{standalone}")
-        tikz_code.append("\\usetikzlibrary{positioning, shapes.gates.logic.US, calc}")
+        tikz_code.append(f"\\usetikzlibrary{{{TIKZ_LIBRARIES}}}")
         tikz_code.append("\\usepackage{amsmath}")
         tikz_code.append("\\begin{document}")
         tikz_code += self.get_tikz_lines()
@@ -843,7 +866,7 @@ class CircuitCanvas(QGraphicsView):
                       document_options=['tikz', 'border=15pt'])
 
         # Add required packages and libraries
-        doc.packages.append(Command('usetikzlibrary', 'positioning, shapes.gates.logic.US, calc'))
+        doc.packages.append(Command('usetikzlibrary', TIKZ_LIBRARIES))
         doc.packages.append(Command('usepackage', 'amsmath'))
         doc.append(NoEscape("\n".join(self.get_tikz_lines())))
         return doc
@@ -937,6 +960,7 @@ class GateItem(QGraphicsItem):
     """
 
     PIN_X = 2 * GRID  # distance of the pins from the centre
+    style = "US"
 
     def __init__(self, gate_type, x, y, inputs=2):
         super().__init__()
@@ -960,7 +984,15 @@ class GateItem(QGraphicsItem):
         self.create_connection_points()
 
     def size(self):
+        if self.style == "IEC":
+            return 50, max(50, max(abs(p.y()) for _, p in self.pin_layout()) * 2 + 30)
         return 80, 60
+
+    def set_style(self, style):
+        self.prepareGeometryChange()
+        self.style = style
+        self.width, self.height = self.size()
+        self.update()
 
     def pin_layout(self):
         """Unrotated (type, local position) of every pin: inputs first, then outputs."""
@@ -974,16 +1006,20 @@ class GateItem(QGraphicsItem):
 
     def tip_x(self):
         """Where the drawn shape ends on the output side, negation circle included."""
+        if self.style == "IEC":
+            return 32.4 if self.gate_type in ("NAND", "NOR", "XNOR", "NOT") else 25
         return {"NAND": 45, "NOR": 45, "XNOR": 45, "NOT": 35}.get(self.gate_type, 40)
 
     def leads(self):
         """Lines joining the pins to the body, drawn underneath it."""
         back, half = -self.width / 2, self.height / 2
-        if self.gate_type in ("XOR", "XNOR"):
+        if self.style != "IEC" and self.gate_type in ("XOR", "XNOR"):
             back, half = back - 6, half - 3  # corner of the extra arc
         for kind, p in self.pin_layout():
             if kind == 'output':
                 yield QPointF(self.tip_x(), 0), p
+            elif self.style == "IEC":
+                yield p, QPointF(back, p.y())
             elif abs(p.y()) > half:
                 yield p, QPointF(back, p.y())  # outer inputs of wide gates meet the extended back edge
                 yield QPointF(back, p.y()), QPointF(back, half if p.y() > 0 else -half)
@@ -1049,6 +1085,15 @@ class GateItem(QGraphicsItem):
     def draw_shape(self, painter):
         for a, b in self.leads():
             painter.drawLine(a, b)
+        if self.style == "IEC":
+            body = self.body_rect()
+            painter.drawRect(body)
+            painter.setFont(QFont("Arial", 11))
+            painter.drawText(body.adjusted(0, 3, 0, 0), Qt.AlignHCenter | Qt.AlignTop, IEC_SYMBOLS[self.gate_type])
+            if self.tip_x() > body.right():
+                r = (self.tip_x() - body.right()) / 2
+                painter.drawEllipse(QPointF(body.right() + r, 0), r, r)
+            return
         painter.translate(-self.width / 2, 0)  # the shapes below are drawn from x = 0 to width
         if self.gate_type == "AND":
             self.draw_and_gate(painter)
@@ -1074,6 +1119,14 @@ class GateItem(QGraphicsItem):
         """Draw AND gate shape"""
         path = QPainterPath()
         path.moveTo(0, -self.height/2)
+        if self.style == "CDH":  # pointed
+            path.lineTo(self.width * 0.4, -self.height/2)
+            path.quadTo(self.width * 0.78, -self.height/2, self.width, 0)
+            path.quadTo(self.width * 0.78, self.height/2, self.width * 0.4, self.height/2)
+            path.lineTo(0, self.height/2)
+            path.closeSubpath()
+            painter.drawPath(path)
+            return
         path.lineTo(self.width - self.height/2, -self.height/2)
         path.arcTo(self.width - self.height, -self.height/2, self.height, self.height, 90, -180)
         path.lineTo(0, self.height/2)
@@ -1148,18 +1201,29 @@ class GateItem(QGraphicsItem):
         Placed by its output anchor and stretched to the size of the canvas shape, over the pin leads.
         """
         name = "buffer" if self.gate_type == "BUF" else self.gate_type.lower()
-        length_cm = (self.width / 2 + self.tip_x()) / PX_PER_CM - TIKZ_GATE_LENGTH_OFFSET_PT[name] / PT_PER_CM
+        if self.style == "IEC":
+            shape = "IEC"
+            fill = ""  # a fill would paint over the symbol
+            size = f"minimum width={self.width / PX_PER_CM:.2f}cm, minimum height={self.height / PX_PER_CM:.2f}cm"
+        else:
+            fill = "fill=white, "  # hides the lead ends under the body
+            shape = "CDH" if self.style == "CDH" and name in ("and", "nand") else "US"
+            length_cm = (self.width / 2 + self.tip_x()) / PX_PER_CM - TIKZ_GATE_LENGTH_OFFSET_PT[name] / PT_PER_CM
+            size = f"minimum width={length_cm:.2f}cm"
         rotation_spec = f", rotate={tikz_angle(self.angle)}" if self.angle else ""
         lines = [f"    \\draw {tikz_point(self.local_to_scene(a))} -- {tikz_point(self.local_to_scene(b))};"
                  for a, b in self.leads()]
-        lines.append(f"    \\node[{name} gate US, draw, fill=white, logic gate inputs={'n' * self.num_inputs}, "
-                     f"minimum width={length_cm:.2f}cm, anchor=output{rotation_spec}] ({gate_id}) "
+        lines.append(f"    \\node[{name} gate {shape}, draw, {fill}logic gate inputs={'n' * self.num_inputs}, "
+                     f"{size}, anchor=output{rotation_spec}] ({gate_id}) "
                      f"at {tikz_point(self.local_to_scene(QPointF(self.tip_x(), 0)))} {{}};")
         return "\n".join(lines)
 
 
 class BlockItem(GateItem):
     """Rectangular digital block: flip-flops, multiplexers, decoders, adders."""
+
+    def set_style(self, style):
+        pass  # looks the same in every style
 
     def __init__(self, block_type, x, y):
         super().__init__(block_type, x, y, len(BLOCK_SPECS[block_type][0]))
@@ -1229,6 +1293,9 @@ class TerminalItem(GateItem):
         self.set_label(label)
 
     FONT = ("Arial", 9)
+
+    def set_style(self, style):
+        pass  # looks the same in every style
 
     def math(self):
         """Renderer if the label contains LaTeX math, else None"""
@@ -1541,6 +1608,12 @@ class ToolPanel(QWidget):
         self.inputs_combo.addItems(["2", "3", "4", "5"])
         props_layout.addRow("Inputs:", self.inputs_combo)
 
+        self.style_combo = QComboBox()
+        for style, title in GATE_STYLES.items():
+            self.style_combo.addItem(title, style)
+        self.style_combo.setToolTip("Gate symbols for the whole circuit. CDH is the US set with a pointed AND/NAND.")
+        props_layout.addRow("Style:", self.style_combo)
+
         self.value_edit = QLineEdit()
         props_layout.addRow("Value:", self.value_edit)
 
@@ -1693,12 +1766,24 @@ class LaTeXCircuitDesigner(QMainWindow):
         self.canvas.tool_panel = self.tool_panel
         self.canvas.message.connect(self.statusBar().showMessage)
         self.canvas.tool_changed.connect(self.main_toolbar.show_tool)
+        combo = self.tool_panel.style_combo
+        self.canvas.style_changed.connect(lambda style: combo.setCurrentIndex(combo.findData(style)))
+        combo.activated.connect(lambda: self.choose_gate_style(combo.currentData()))
+        saved = theme.settings().value("gate_style", "US")
+        self.canvas.set_gate_style(saved if saved in GATE_STYLES else "US")
+        self.canvas.history = [self.canvas.get_state()]  # the starting style is not an undo step
+        self.canvas.history_index = 0
         self.canvas.set_tool("select")
         self.code_viewer.export_pdf_requested = self.export_pdf
         self.code_viewer.update_code_requested = lambda: self.code_viewer.set_code(self.canvas.get_all_tikz_code())
         # Connect the new rotate action if it exists on the toolbar
         if hasattr(self.main_toolbar, 'rotate_action'):
             self.main_toolbar.rotate_action.triggered.connect(self.rotate_selected_gate)
+
+    def choose_gate_style(self, style):
+        self.canvas.set_gate_style(style)
+        theme.settings().setValue("gate_style", style)
+        self.update_code()
 
     def rotate_selected_gate(self):
         self.canvas.rotate_selected()
@@ -1708,7 +1793,7 @@ class LaTeXCircuitDesigner(QMainWindow):
         self.canvas.cancel_connection()
         self.canvas.clear_guides()
         self.canvas.commit()
-        self.canvas.load_state({"parts": [], "dots": [], "texts": [], "wires": []})
+        self.canvas.load_state({"style": self.canvas.gate_style, "parts": [], "dots": [], "texts": [], "wires": []})
         self.canvas.commit()
         self.update_code()
 

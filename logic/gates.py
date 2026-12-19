@@ -200,6 +200,7 @@ class CircuitCanvas(QGraphicsView):
     def set_tool(self, tool):
         """Set the current drawing tool"""
         self.cancel_connection()
+        self.scene.setFocusItem(None)  # finish editing a label
         self.current_tool = tool
         self.setDragMode(QGraphicsView.RubberBandDrag if tool == "select" else QGraphicsView.NoDrag)
         self.setFocus()  # single-key shortcuts work right after clicking a tool button

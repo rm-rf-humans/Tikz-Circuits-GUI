@@ -9,7 +9,7 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QHBoxLayout
                              QTextEdit, QSplitter, QFileDialog, QMessageBox, QGroupBox,
                              QFormLayout, QComboBox, QGraphicsEllipseItem, QGraphicsPolygonItem,
                              QGraphicsPathItem, QGridLayout, QFrame, QInputDialog)
-from PyQt5.QtCore import Qt, QRect, QRectF, QPointF, pyqtSignal, QTimer, QLineF
+from PyQt5.QtCore import Qt, QEvent, QRect, QRectF, QPointF, pyqtSignal, QTimer, QLineF
 from PyQt5.QtGui import QPen, QBrush, QColor, QFont, QPainter, QPixmap, QPolygonF, QPainterPath, QPainterPathStroker, QTransform
 from pylatex import Document, Command, NoEscape
 
@@ -699,6 +699,12 @@ class CircuitCanvas(QGraphicsView):
             self.zoom(1.15 if event.angleDelta().y() > 0 else 1 / 1.15)
         else:
             super().wheelEvent(event)
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.NativeGesture and event.gestureType() == Qt.ZoomNativeGesture:
+            self.zoom(1 + event.value())  # trackpad pinch
+            return True
+        return super().viewportEvent(event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

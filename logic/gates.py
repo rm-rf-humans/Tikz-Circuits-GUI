@@ -1005,7 +1005,7 @@ class PreviewWire(QGraphicsItem):
 
 class CanvasWithRulers(QWidget):
     """Widget that combines canvas with rulers"""
-    
+
     def __init__(self, circuit_canvas):
         super().__init__()
         self.canvas = circuit_canvas
@@ -1018,28 +1018,28 @@ class CanvasWithRulers(QWidget):
         layout = QGridLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        
+
         # Get rulers from the canvas's ruler manager
         h_ruler, v_ruler = self.canvas.ruler_manager.get_rulers()
-        
+
         # Create corner widget (top-left corner)
         self.corner = corner = QFrame()
         corner.setFixedSize(25, 25)
         corner.setStyleSheet("background-color: #f0f0f0; border: 1px solid #999;")
-        
+
         # Add widgets to grid layout
         layout.addWidget(corner, 0, 0)          # Top-left corner
         layout.addWidget(h_ruler, 0, 1)         # Horizontal ruler (top)
         layout.addWidget(v_ruler, 1, 0)         # Vertical ruler (left)
         layout.addWidget(self.canvas, 1, 1)     # Canvas (main area)
-        
+
         # Make sure the canvas takes up remaining space
         layout.setRowStretch(1, 1)
         layout.setColumnStretch(1, 1)
-        
+
         # Connect ruler updates to canvas view changes
         self.canvas.ruler_manager.rulers_toggled.connect(self.on_rulers_toggled)
-    
+
     def on_rulers_toggled(self, visible):
         self.corner.setVisible(visible)
 
@@ -1065,7 +1065,7 @@ class ToolPanel(QWidget):
 
         for gate in GATE_TYPES:
             btn = QPushButton(gate)
-            
+
             btn.clicked.connect(lambda checked, g=gate: self.tool_selected.emit(g))
             gates_layout.addWidget(btn)
 
@@ -1115,53 +1115,53 @@ class ToolPanel(QWidget):
 
 class CodeViewer(QWidget):
     """Panel to view and edit generated TikZ code"""
-    
+
     def __init__(self):
         super().__init__()
         self.setup_ui()
-        
+
     def setup_ui(self):
         layout = QVBoxLayout()
-        
+
         # Label
         label = QLabel("Generated TikZ Code:")
         layout.addWidget(label)
-        
+
         # Text editor
         self.text_edit = QTextEdit()
         self.text_edit.setFont(QFont("Courier", 10))
         layout.addWidget(self.text_edit)
-        
+
         # Buttons
         btn_layout = QHBoxLayout()
-        
+
         update_btn = QPushButton("Update Code")
         update_btn.clicked.connect(self.update_code_requested)
         btn_layout.addWidget(update_btn)
-        
+
         copy_btn = QPushButton("Copy to Clipboard")
         copy_btn.clicked.connect(self.copy_to_clipboard)
         btn_layout.addWidget(copy_btn)
-        
+
         export_pdf_btn = QPushButton("Export PDF")
         export_pdf_btn.clicked.connect(self.export_pdf_requested)
         btn_layout.addWidget(export_pdf_btn)
-        
+
         layout.addLayout(btn_layout)
         self.setLayout(layout)
-        
+
     def update_code_requested(self):
         """Signal to update the code from the canvas"""
         pass  # Will be connected to main window
-        
+
     def export_pdf_requested(self):
         """Signal to export PDF from the canvas"""
         pass  # Will be connected to main window
-        
+
     def copy_to_clipboard(self):
         """Copy code to clipboard"""
         QApplication.clipboard().setText(self.text_edit.toPlainText())
-        
+
     def set_code(self, code):
         """Set the displayed code"""
         self.text_edit.setText(code)
@@ -1169,32 +1169,32 @@ class CodeViewer(QWidget):
 
 class LaTeXCircuitDesigner(QMainWindow):
     """Main application window"""
-    
+
     def __init__(self):
         super().__init__()
         self.main_toolbar = HorizontalActionsToolbar(self)
         self.setup_ui()
         self.setup_menu()
         self.setup_connections()
-        
+
     def setup_ui(self):
         self.setWindowTitle("LaTeX Circuit Designer")
         self.setGeometry(100, 100, 1200, 800)
-        
+
         self.addToolBar(self.main_toolbar)
-        
+
         # Central widget with splitter
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
-        
+
         main_layout = QHBoxLayout()
         splitter = QSplitter(Qt.Horizontal)
-        
+
         # Tool panel
         self.tool_panel = ToolPanel()
         self.tool_panel.setMaximumWidth(200)
         splitter.addWidget(self.tool_panel)
-        
+
         # Canvas
         self.canvas = CircuitCanvas()
         self.canvas_with_rulers = CanvasWithRulers(self.canvas)
@@ -1204,18 +1204,18 @@ class LaTeXCircuitDesigner(QMainWindow):
         self.code_viewer = CodeViewer()
         self.code_viewer.setMaximumWidth(350)
         splitter.addWidget(self.code_viewer)
-        
+
         # Set splitter proportions
         splitter.setSizes([200, 650, 350])
-        
+
         main_layout.addWidget(splitter)
         central_widget.setLayout(main_layout)
-        
+
         # Auto-update code periodically
         self.update_timer = QTimer()
         self.update_timer.timeout.connect(self.update_code)
         self.update_timer.start(1000)
-        
+
     def setup_menu(self):
             menubar = self.menuBar()
 
@@ -1248,13 +1248,13 @@ class LaTeXCircuitDesigner(QMainWindow):
         if not selected_items:
             QMessageBox.information(self, "Rotate Gate", "No gate selected.")
             return
-        
+
         rotated_any = False
         for item in selected_items:
             if isinstance(item, GateItem):
                 item.rotate_gate()
                 rotated_any = True
-        
+
         if rotated_any:
             self.update_code() # Update TikZ code if a gate was rotated
             self.canvas.scene.update() # Ensure scene redraws
@@ -1267,15 +1267,15 @@ class LaTeXCircuitDesigner(QMainWindow):
         self.canvas.clear_guides()
         self.canvas.scene.clear()
         self.update_code()
-        
+
     def open_circuit(self):
         """Open a circuit file"""
         QMessageBox.information(self, "Info", "Open functionality not yet implemented")
-        
+
     def save_circuit(self):
         """Save the current circuit"""
         QMessageBox.information(self, "Info", "Save functionality not yet implemented")
-        
+
     def export_tikz(self):
         """Export TikZ code to file"""
         filename, _ = QFileDialog.getSaveFileName(
@@ -1289,7 +1289,7 @@ class LaTeXCircuitDesigner(QMainWindow):
                 QMessageBox.information(self, "Success", f"TikZ code exported to {filename}")
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Failed to export: {str(e)}")
-    
+
     def export_pdf(self):
         """Export circuit as PDF using PyLaTeX"""
         filename, _ = QFileDialog.getSaveFileName(
@@ -1302,7 +1302,7 @@ class LaTeXCircuitDesigner(QMainWindow):
                 QMessageBox.information(self, "Success", f"PDF exported to {filename}")
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Failed to export PDF: {str(e)}")
-    
+
     def export_complete_document(self):
         """Export complete LaTeX document"""
         filename, _ = QFileDialog.getSaveFileName(
@@ -1315,7 +1315,7 @@ class LaTeXCircuitDesigner(QMainWindow):
                 QMessageBox.information(self, "Success", f"Complete document exported to {filename}")
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Failed to export document: {str(e)}")
-                
+
     def delete_selected(self):
         focus = self.canvas.scene.focusItem()
         if isinstance(focus, TextItem) and focus.is_editing():
@@ -1344,7 +1344,7 @@ class LaTeXCircuitDesigner(QMainWindow):
                     item.start_connection.remove_wire(item)
                 if item.end_connection:
                     item.end_connection.remove_wire(item)
-            
+
             # For JunctionPoint, remove connected wires
             elif isinstance(item, JunctionPoint):
                 for wire in list(item.connected_wires): # Iterate over a copy
@@ -1355,11 +1355,11 @@ class LaTeXCircuitDesigner(QMainWindow):
                         wire.end_connection.remove_wire(wire)
                     elif wire.end_connection == item and wire.start_connection:
                         wire.start_connection.remove_wire(wire)
-            
+
             if item.scene(): # Ensure item is still in scene before removing
                  self.canvas.scene.removeItem(item)
         self.update_code()
-        
+
     def update_code(self):
         code = self.canvas.get_all_tikz_code()
         self.code_viewer.set_code(code)
@@ -1367,10 +1367,10 @@ class LaTeXCircuitDesigner(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-    
+
     window = LaTeXCircuitDesigner()
     window.show()
-    
+
     sys.exit(app.exec_())
 
 

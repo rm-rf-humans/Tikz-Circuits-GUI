@@ -1136,7 +1136,7 @@ class CodeViewer(QWidget):
         btn_layout = QHBoxLayout()
 
         update_btn = QPushButton("Update Code")
-        update_btn.clicked.connect(self.update_code_requested)
+        update_btn.clicked.connect(lambda: self.update_code_requested())  # looked up late: the main window replaces it
         btn_layout.addWidget(update_btn)
 
         copy_btn = QPushButton("Copy to Clipboard")
@@ -1144,7 +1144,7 @@ class CodeViewer(QWidget):
         btn_layout.addWidget(copy_btn)
 
         export_pdf_btn = QPushButton("Export PDF")
-        export_pdf_btn.clicked.connect(self.export_pdf_requested)
+        export_pdf_btn.clicked.connect(lambda: self.export_pdf_requested())
         btn_layout.addWidget(export_pdf_btn)
 
         layout.addLayout(btn_layout)
@@ -1239,6 +1239,7 @@ class LaTeXCircuitDesigner(QMainWindow):
         self.tool_panel.tool_selected.connect(self.canvas.set_tool)
         self.canvas.tool_panel = self.tool_panel
         self.code_viewer.export_pdf_requested = self.export_pdf
+        self.code_viewer.update_code_requested = lambda: self.code_viewer.set_code(self.canvas.get_all_tikz_code())
         # Connect the new rotate action if it exists on the toolbar
         if hasattr(self.main_toolbar, 'rotate_action'):
             self.main_toolbar.rotate_action.triggered.connect(self.rotate_selected_gate)

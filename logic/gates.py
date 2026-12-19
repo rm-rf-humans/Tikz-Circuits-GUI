@@ -1079,7 +1079,7 @@ class ToolPanel(QWidget):
             btn.clicked.connect(lambda checked, c=component: self.tool_selected.emit(c))
             digital_layout.addWidget(btn)
         digital_layout.addStretch()
-        self.tool_box.addItem(digital_page, "Digital Components")
+        self.tool_box.addItem(digital_page, "Digital Parts")
 
         circuits_page = QWidget()
         circuits_layout = QVBoxLayout(circuits_page)
@@ -1093,7 +1093,7 @@ class ToolPanel(QWidget):
             circuits_layout.addWidget(btn)
 
         circuits_layout.addStretch()
-        self.tool_box.addItem(circuits_page, "Circuit Components")
+        self.tool_box.addItem(circuits_page, "Circuit Parts")
 
         props_group = QGroupBox("Properties")
         props_layout = QFormLayout()
@@ -1140,7 +1140,7 @@ class CodeViewer(QWidget):
         update_btn.clicked.connect(lambda: self.update_code_requested())  # looked up late: the main window replaces it
         btn_layout.addWidget(update_btn)
 
-        copy_btn = QPushButton("Copy to Clipboard")
+        copy_btn = QPushButton("Copy")
         copy_btn.clicked.connect(self.copy_to_clipboard)
         btn_layout.addWidget(copy_btn)
 

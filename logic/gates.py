@@ -213,9 +213,9 @@ class CircuitCanvas(QGraphicsView):
         elif self.current_tool == "select":
             hint = "Drag from any pin to draw a wire  |  double-click a wire to branch from it  |  R rotates, arrow keys nudge"
         elif self.current_tool == "wire":
-            hint = "Click a pin or a wire to start  |  Esc to stop"
+            hint = "Click a pin or a wire to start  |  drag a part to move it  |  Esc to stop"
         else:
-            hint = f"Click to place: {self.current_tool}  |  Esc to stop"
+            hint = f"Click to place: {self.current_tool}  |  drag a part to move it  |  Esc to stop"
         self.message.emit(hint)
 
     # --- finding things under the mouse -------------------------------------------------
@@ -229,6 +229,10 @@ class CircuitCanvas(QGraphicsView):
                  if isinstance(i, WirePoint)]
         distance, _, point = min(found, default=(None, 0, None))
         return point if point and distance <= r else None
+
+    def on_movable(self, view_pos):
+        """On a part or label, and not on one of its pins?"""
+        return isinstance(self.itemAt(view_pos), (GateItem, TextItem)) and not self.point_near(view_pos, 8)
 
     def wire_near(self, view_pos):
         r = 5
@@ -388,6 +392,9 @@ class CircuitCanvas(QGraphicsView):
             self.escape()
             return
         if event.button() == Qt.LeftButton:
+            if not self.connecting and self.on_movable(pos):
+                super().mousePressEvent(event)  # any tool: pressing a part or label selects and moves it
+                return
             if self.connecting or self.current_tool == "wire":
                 was_connecting = self.connecting
                 self.handle_wire_click(pos)
@@ -403,15 +410,14 @@ class CircuitCanvas(QGraphicsView):
                 self.pressed_junction = point  # click = wire from it, drag = move it
                 self.press_pos = pos
             elif self.current_tool == "text":
-                if not isinstance(self.itemAt(pos), TextItem):
-                    text = TextItem("Text", self.mapToScene(pos))
-                    self.scene.addItem(text)
-                    text.start_editing()
-                    return
+                text = TextItem("Text", self.mapToScene(pos))
+                self.scene.addItem(text)
+                text.start_editing()
+                return
             elif self.current_tool in COMPONENT_TYPES:
                 self.place_component(self.mapToScene(pos))
                 return
-        if self.current_tool in ("select", "text"):
+        if self.current_tool == "select":
             super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
@@ -433,10 +439,10 @@ class CircuitCanvas(QGraphicsView):
             if self.wire_has_corners:
                 self.finish_wire()
             return
-        if self.current_tool not in ("select", "text") or event.button() != Qt.LeftButton:
-            return  # the second press of a double-click must not place a second part
-        if self.point_near(event.pos(), 8):
+        if event.button() != Qt.LeftButton or self.point_near(event.pos(), 8):
             return
+        if self.current_tool != "select" and not self.on_movable(event.pos()):
+            return  # the second press of a double-click must not place a second part
         wire = self.wire_near(event.pos())
         if wire and self.current_tool == "select":
             self.begin_wire(wire=wire, scene_pos=self.mapToScene(event.pos()))

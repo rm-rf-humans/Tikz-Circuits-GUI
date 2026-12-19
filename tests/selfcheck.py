@@ -221,6 +221,33 @@ key(Qt.Key_Escape)
 assert not label.is_editing()
 assert c.history[c.history_index]["texts"][0][0] == "Ra"
 
+# Any tool: dragging a part or label moves it and adds nothing
+for tool in ("wire", "text", "NAND", "INPUT", "select"):
+    win.new_circuit()
+    mover, other = place("AND", 0, 0), place("OR", 200, 100)
+    drag(mover.output_points[0].get_scene_pos(), other.input_points[0].get_scene_pos())
+    c.set_tool(tool)
+    drag((0, 0), (0, -75))
+    assert g.xy(mover.pos()) == (0, -75) and c.current_tool == tool, (tool, mover.pos())
+    assert len(all_of(g.GateItem)) == 2 and not all_of(g.TextItem), tool
+    check_wires()
+    win.main_toolbar.undo_action.trigger()
+    assert g.xy(part("AND").pos()) == (0, 0), tool
+c.set_tool("AND")
+click((-200, -100))
+click((-200, -100))  # again on the part just placed: selects it, no second one on top
+assert len(all_of(g.GateItem)) == 3
+win.new_circuit()
+c.set_tool("text")
+click((-200, -200))
+label = all_of(g.TextItem)[0]
+QTest.keyClicks(c, "Ra")
+c.set_tool("AND")
+start = label.sceneBoundingRect().center()
+drag(start, start + QPointF(40, 30))
+assert len(all_of(g.GateItem)) == 0 and label.pos() == QPointF(-160, -170), label.pos()
+c.set_tool("select")
+
 # Zoom (clamped), rulers and guides
 c.zoom(2)
 c.zoom(10)

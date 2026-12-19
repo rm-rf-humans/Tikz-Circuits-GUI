@@ -27,6 +27,8 @@ No need to pick a tool first:
 - While wiring, click empty space to place a corner yourself, double-click to end the wire there, `Esc` to cancel.
 - To branch, double-click a wire or click an existing branch dot (dragging the dot moves it).
 
+Parts and labels can be dragged with any tool active; there is no need to switch to Select.
+
 ## Shortcuts
 Single keys work while the canvas has focus (click it once).
 

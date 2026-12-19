@@ -1087,7 +1087,8 @@ class ToolPanel(QWidget):
         circuit_components = ["Resistor", "Capacitor", "Inductor", "VoltageSource", "CurrentSource"]
         for component in circuit_components:
             btn = QPushButton(component)
-
+            btn.setEnabled(False)  # nothing can draw these yet
+            btn.setToolTip("Not available yet")
             btn.clicked.connect(lambda checked, c=component: self.tool_selected.emit(c))
             circuits_layout.addWidget(btn)
 

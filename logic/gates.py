@@ -36,6 +36,8 @@ BLOCK_SPECS = {
 }
 COMPONENT_TYPES = GATE_TYPES + TERMINAL_TYPES + list(BLOCK_SPECS)
 
+GRID = 25  # pins sit on multiples of this around a part's origin, so snapped parts always line up
+
 # TikZ "X gate US" input-to-output length = minimum width + this offset (pt), measured with pdflatex.
 TIKZ_GATE_LENGTH_OFFSET_PT = {"and": 0.4, "or": -4.16, "xor": 2.22, "nand": 4.6,
                               "nor": 0.01, "xnor": 6.39, "not": -1.79, "buffer": -5.49}
@@ -92,7 +94,7 @@ class CircuitCanvas(QGraphicsView):
         # Enable mouse tracking for preview wire
         self.setMouseTracking(True)
 
-        self.grid_size = 25
+        self.grid_size = GRID
         self.snap_to_grid_enabled = True  # Renamed to avoid conflict
         self.show_grid = True
 
@@ -532,7 +534,12 @@ class ConnectionPoint(QGraphicsEllipseItem):
 
 
 class GateItem(QGraphicsItem):
-    """Custom graphics item for logic gates with proper shapes"""
+    """Custom graphics item for logic gates with proper shapes.
+
+    The origin is the centre of the part; pins lie on grid multiples around it, in every rotation.
+    """
+
+    PIN_X = 2 * GRID  # distance of the pins from the centre
 
     def __init__(self, gate_type, x, y, inputs=2):
         super().__init__()
@@ -560,15 +567,31 @@ class GateItem(QGraphicsItem):
 
     def pin_layout(self):
         """Unrotated (type, local position) of every pin: inputs first, then outputs."""
-        if self.num_inputs == 2:
-            ys = [-5.0, 5.0]
-        else:
-            spacing = self.height / (self.num_inputs + 1)
-            ys = [spacing * (i + 1) - self.height / 2 for i in range(self.num_inputs)]
-        return [('input', QPointF(-12, y)) for y in ys] + [('output', QPointF(self.width, 0))]
+        # symmetric rows; an even count leaves the middle row free
+        half = self.num_inputs // 2
+        rows = [r for r in range(-half, half + 1) if r or self.num_inputs % 2]
+        return [('input', QPointF(-self.PIN_X, r * GRID)) for r in rows] + [('output', QPointF(self.PIN_X, 0))]
 
     def body_rect(self):
-        return QRectF(0, -self.height / 2, self.width, self.height)
+        return QRectF(-self.width / 2, -self.height / 2, self.width, self.height)
+
+    def tip_x(self):
+        """Where the drawn shape ends on the output side, negation circle included."""
+        return {"NAND": 45, "NOR": 45, "XNOR": 45, "NOT": 35}.get(self.gate_type, 40)
+
+    def leads(self):
+        """Lines joining the pins to the body, drawn underneath it."""
+        back, half = -self.width / 2, self.height / 2
+        if self.gate_type in ("XOR", "XNOR"):
+            back, half = back - 6, half - 3  # corner of the extra arc
+        for kind, p in self.pin_layout():
+            if kind == 'output':
+                yield QPointF(self.tip_x(), 0), p
+            elif abs(p.y()) > half:
+                yield p, QPointF(back, p.y())  # outer inputs of wide gates meet the extended back edge
+                yield QPointF(back, p.y()), QPointF(back, half if p.y() > 0 else -half)
+            else:
+                yield p, QPointF(-10 if p.y() == 0 else -26, p.y())  # ends hidden under curved backs too
 
     def rotate_gate(self):
         self.prepareGeometryChange() # Notify before the bounding rect changes
@@ -579,11 +602,7 @@ class GateItem(QGraphicsItem):
 
     def get_rotation_transform(self):
         """Get the rotation transform used for this gate"""
-        transform = QTransform()
-        transform.translate(self.width / 2, 0)  # To rotation center
-        transform.rotate(self.angle)            # Rotate
-        transform.translate(-self.width / 2, 0) # Back from rotation center
-        return transform
+        return QTransform().rotate(self.angle)
 
     def local_to_scene(self, p):
         """Unrotated local point -> scene point."""
@@ -623,6 +642,9 @@ class GateItem(QGraphicsItem):
         painter.restore() # Restore painter state (removes rotation for other items)
 
     def draw_shape(self, painter):
+        for a, b in self.leads():
+            painter.drawLine(a, b)
+        painter.translate(-self.width / 2, 0)  # the shapes below are drawn from x = 0 to width
         if self.gate_type == "AND":
             self.draw_and_gate(painter)
         elif self.gate_type == "OR":
@@ -668,13 +690,16 @@ class GateItem(QGraphicsItem):
         """Draw XOR gate shape"""
         self.draw_or_gate(painter) # Draw OR shape first
 
+        painter.save()
         extra_arc_path = QPainterPath()
 
         arc_x_offset = -8
         extra_arc_path.moveTo(arc_x_offset, -self.height/2)
         extra_arc_path.quadTo(arc_x_offset + self.width/8, -self.height/4, arc_x_offset + self.width/8, 0)
         extra_arc_path.quadTo(arc_x_offset + self.width/8, self.height/4, arc_x_offset, self.height/2)
+        painter.setBrush(Qt.NoBrush)
         painter.drawPath(extra_arc_path)
+        painter.restore()
 
     def draw_not_gate(self, painter):
         """Draw NOT gate shape (triangle with circle)"""
@@ -719,42 +744,44 @@ class GateItem(QGraphicsItem):
     def get_tikz_code(self, gate_id):
         """Generate TikZ code for this gate.
 
-        Placed by its output anchor at the GUI output pin and stretched so its inputs sit on the GUI input
-        pins; wires are drawn to the exact GUI pin coordinates, so the export matches the canvas.
+        Placed by its output anchor and stretched to the size of the canvas shape, over the pin leads.
         """
         name = "buffer" if self.gate_type == "BUF" else self.gate_type.lower()
-        length_cm = (self.width + 12) / PX_PER_CM - TIKZ_GATE_LENGTH_OFFSET_PT[name] / PT_PER_CM
+        length_cm = (self.width / 2 + self.tip_x()) / PX_PER_CM - TIKZ_GATE_LENGTH_OFFSET_PT[name] / PT_PER_CM
         rotation_spec = f", rotate={tikz_angle(self.angle)}" if self.angle else ""
-        return (f"    \\node[{name} gate US, draw, logic gate inputs={'n' * self.num_inputs}, "
-                f"minimum width={length_cm:.2f}cm, anchor=output{rotation_spec}] ({gate_id}) "
-                f"at {tikz_point(self.output_points[0].get_scene_pos())} {{}};")
+        lines = [f"    \\draw {tikz_point(self.local_to_scene(a))} -- {tikz_point(self.local_to_scene(b))};"
+                 for a, b in self.leads()]
+        lines.append(f"    \\node[{name} gate US, draw, fill=white, logic gate inputs={'n' * self.num_inputs}, "
+                     f"minimum width={length_cm:.2f}cm, anchor=output{rotation_spec}] ({gate_id}) "
+                     f"at {tikz_point(self.local_to_scene(QPointF(self.tip_x(), 0)))} {{}};")
+        return "\n".join(lines)
 
 
 class BlockItem(GateItem):
     """Rectangular digital block: flip-flops, multiplexers, decoders, adders."""
 
-    PITCH = 25  # pin spacing, one grid cell
-
     def __init__(self, block_type, x, y):
         super().__init__(block_type, x, y, len(BLOCK_SPECS[block_type][0]))
 
-    def size(self):
-        left, right = BLOCK_SPECS[self.gate_type]
-        return 80, self.PITCH * (max(len(left), len(right)) + 1)
-
     def side_pins(self, count, x):
-        return [QPointF(x, self.PITCH * (i - (count - 1) / 2)) for i in range(count)]
+        # two pins straddle the middle row, more are consecutive rows
+        rows = [-1, 1] if count == 2 else range(-((count - 1) // 2), count // 2 + 1)
+        return [QPointF(x, r * GRID) for r in rows]
 
     def pin_layout(self):
         left, right = BLOCK_SPECS[self.gate_type]
-        return ([('input', p) for p in self.side_pins(len(left), -20)] +
-                [('output', p) for p in self.side_pins(len(right), self.width + 20)])
+        return ([('input', p) for p in self.side_pins(len(left), -self.PIN_X)] +
+                [('output', p) for p in self.side_pins(len(right), self.PIN_X)])
+
+    def body_rect(self):
+        ys = [p.y() for _, p in self.pin_layout()]
+        return QRectF(-self.width / 2, min(ys) - GRID, self.width, max(ys) - min(ys) + 2 * GRID)
 
     def labeled_pins(self):
         """(pin position, body edge point, label, is_input) for every pin."""
         left, right = BLOCK_SPECS[self.gate_type]
         for (kind, p), label in zip(self.pin_layout(), left + right):
-            edge_x = 0 if kind == 'input' else self.width
+            edge_x = self.width / 2 * (-1 if kind == 'input' else 1)
             yield p, QPointF(edge_x, p.y()), label, kind == 'input'
 
     def clock_triangle(self, edge):
@@ -763,16 +790,16 @@ class BlockItem(GateItem):
     def draw_shape(self, painter):
         painter.drawRect(self.body_rect())
         painter.setFont(QFont("Arial", 8))
-        top = -self.height / 2
-        painter.drawText(QRectF(0, top + 1, self.width, 14), Qt.AlignHCenter | Qt.AlignTop, self.gate_type)
+        r = self.body_rect()
+        painter.drawText(QRectF(r.left(), r.top() + 1, r.width(), 14), Qt.AlignHCenter | Qt.AlignTop, self.gate_type)
         for p, edge, label, is_input in self.labeled_pins():
             painter.drawLine(p, edge)
             if label == "CLK":
                 painter.drawPolyline(QPolygonF(self.clock_triangle(edge)))
             elif is_input:
-                painter.drawText(QRectF(4, p.y() - 8, self.width / 2 - 4, 16), Qt.AlignLeft | Qt.AlignVCenter, label)
+                painter.drawText(QRectF(edge.x() + 4, p.y() - 8, self.width / 2 - 4, 16), Qt.AlignLeft | Qt.AlignVCenter, label)
             else:
-                painter.drawText(QRectF(self.width / 2, p.y() - 8, self.width / 2 - 4, 16), Qt.AlignRight | Qt.AlignVCenter, label)
+                painter.drawText(QRectF(0, p.y() - 8, self.width / 2 - 4, 16), Qt.AlignRight | Qt.AlignVCenter, label)
 
     def get_tikz_code(self, block_id):
         rot = tikz_angle(self.angle)
@@ -805,13 +832,16 @@ class TerminalItem(GateItem):
 
     def pin_layout(self):
         if self.gate_type == "INPUT":
-            return [('output', QPointF(self.width, 0))]
+            return [('output', QPointF(0, 0))]
         return [('input', QPointF(0, 0))]
+
+    def body_rect(self):
+        return QRectF(-self.width if self.gate_type == "INPUT" else 0, -self.height / 2, self.width, self.height)
 
     def lead(self):
         """Wire stub (from, to) and the label anchor point/alignment, in local coordinates."""
         if self.gate_type == "INPUT":
-            return QPointF(30, 0), QPointF(self.width, 0)
+            return QPointF(-20, 0), QPointF(0, 0)
         return QPointF(0, 0), QPointF(20, 0)
 
     def draw_shape(self, painter):
@@ -819,7 +849,7 @@ class TerminalItem(GateItem):
         painter.drawLine(a, b)
         painter.setFont(QFont("Arial", 9))
         if self.gate_type == "INPUT":
-            painter.drawText(QRectF(0, -10, 28, 20), Qt.AlignRight | Qt.AlignVCenter, self.label)
+            painter.drawText(QRectF(-50, -10, 28, 20), Qt.AlignRight | Qt.AlignVCenter, self.label)
         else:
             painter.drawText(QRectF(22, -10, 28, 20), Qt.AlignLeft | Qt.AlignVCenter, self.label)
 

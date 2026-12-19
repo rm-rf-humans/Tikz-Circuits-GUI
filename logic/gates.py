@@ -1173,6 +1173,7 @@ class LaTeXCircuitDesigner(QMainWindow):
 
     def __init__(self):
         super().__init__()
+        self.shown_code = None
         self.main_toolbar = HorizontalActionsToolbar(self)
         self.setup_ui()
         self.setup_menu()
@@ -1364,7 +1365,9 @@ class LaTeXCircuitDesigner(QMainWindow):
 
     def update_code(self):
         code = self.canvas.get_all_tikz_code()
-        self.code_viewer.set_code(code)
+        if code != self.shown_code:  # leave edits, selection and scrolling alone until the circuit changes
+            self.shown_code = code
+            self.code_viewer.set_code(code)
 
 
 def main():

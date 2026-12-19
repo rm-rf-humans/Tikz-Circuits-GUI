@@ -1,3 +1,5 @@
 pylatex==1.4.2
 PyQt5==5.15.11
 PyQt5_sip==12.17.0
+ziamath==0.13
+latex2mathml==3.81.1

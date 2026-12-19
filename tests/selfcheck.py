@@ -248,6 +248,25 @@ drag(start, start + QPointF(40, 30))
 assert len(all_of(g.GateItem)) == 0 and label.pos() == QPointF(-160, -170), label.pos()
 c.set_tool("select")
 
+# Math labels: source while editing, rendered otherwise, exported as typed
+win.new_circuit()
+c.set_tool("text")
+click((-200, -200))
+label = all_of(g.TextItem)[0]
+source = r"$F = \overline{A \lor B} \oplus C_{in}$"
+QTest.keyClicks(c, source)
+assert label.math() is None and label.toPlainText() == source
+key(Qt.Key_Escape)
+assert label.math() and "{" + source + "}" in c.get_all_tikz_code()
+assert label.boundingRect().width() < 150  # the rendered formula, not the long source
+double_click(label.sceneBoundingRect().center())
+assert label.is_editing() and label.math() is None
+key(Qt.Key_Escape)
+for text, drawn in (("plain", False), (r"costs \$5 and \$6", False), (r"$\frac{a$", False), ("$x", False), ("", False),
+                    (r"$\land \lor \lnot \neg \oplus \odot \bar{A} \frac{a}{b}$", True), ("two\n$x_1$ lines", True)):
+    assert bool(g.render(text, 13, "#e6e6e6")) == drawn, text
+c.set_tool("select")
+
 # Zoom (clamped), rulers and guides
 c.zoom(2)
 c.zoom(10)
@@ -273,7 +292,7 @@ assert c.get_all_tikz_code() == code
 
 # Export
 code = c.get_all_tikz_code()
-assert "\\begin{tikzpicture}" in c.generate_complete_document().dumps() and "{Ra}" in code
+assert "\\begin{tikzpicture}" in c.generate_complete_document().dumps() and source in code
 win.new_circuit()
 assert not any(c.get_state().values())
 win.main_toolbar.undo_action.trigger()

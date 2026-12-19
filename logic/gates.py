@@ -10,7 +10,7 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QHBoxLayout
                              QFormLayout, QComboBox, QGraphicsEllipseItem, QGraphicsPolygonItem,
                              QGraphicsPathItem, QGridLayout, QFrame, QInputDialog)
 from PyQt5.QtCore import Qt, QEvent, QRect, QRectF, QPointF, pyqtSignal, QTimer, QLineF
-from PyQt5.QtGui import QPen, QBrush, QColor, QFont, QPainter, QPixmap, QPolygonF, QPainterPath, QPainterPathStroker, QTransform
+from PyQt5.QtGui import QPen, QBrush, QColor, QFont, QPainter, QPixmap, QPolygonF, QPainterPath, QPainterPathStroker, QTransform, QFontInfo
 from pylatex import Document, Command, NoEscape
 
 
@@ -19,6 +19,7 @@ from theme import shade
 from rulers import RulerManager
 from toolbar.app_toolbar import HorizontalActionsToolbar
 from logic.router import route, segment_hits
+from logic.latex_label import render
 
 PX_PER_CM = 50  # scene pixels per TikZ centimetre
 PT_PER_CM = 28.4528
@@ -214,6 +215,8 @@ class CircuitCanvas(QGraphicsView):
             hint = "Drag from any pin to draw a wire  |  double-click a wire to branch from it  |  R rotates, arrow keys nudge"
         elif self.current_tool == "wire":
             hint = "Click a pin or a wire to start  |  drag a part to move it  |  Esc to stop"
+        elif self.current_tool == "text":
+            hint = r"Click to place text  |  math goes between $ signs, e.g. $\overline{A} \oplus B$  |  Esc to stop"
         else:
             hint = f"Click to place: {self.current_tool}  |  drag a part to move it  |  Esc to stop"
         self.message.emit(hint)
@@ -503,6 +506,11 @@ class CircuitCanvas(QGraphicsView):
             self.set_tool("select")
         else:
             self.scene.clearSelection()
+
+    def label_edited(self, text):
+        if "$" in text and not render(text, 13, shade(1).name()):
+            self.message.emit("Can't preview this LaTeX here. It is still exported exactly as typed.")
+        self.commit()
 
     # --- editing --------------------------------------------------------------------------
 
@@ -1266,7 +1274,9 @@ class TerminalItem(GateItem):
 
 
 class TextItem(QGraphicsTextItem):
-    """Free text label. Double-click to edit; exported as a TikZ node (LaTeX allowed)."""
+    """Free text label, $math$ included. Double-click to edit the source; exported as a TikZ node."""
+
+    MARGIN = 4
 
     def __init__(self, text, pos):
         super().__init__(text)
@@ -1278,7 +1288,38 @@ class TextItem(QGraphicsTextItem):
     def is_editing(self):
         return bool(self.textInteractionFlags() & Qt.TextEditorInteraction)
 
+    def math(self):
+        """Renderer if the label is to be shown as LaTeX math, else None"""
+        if self.is_editing():
+            return None
+        return render(self.toPlainText(), QFontInfo(self.font()).pixelSize(), shade(1).name())
+
+    def boundingRect(self):
+        math = self.math()
+        if not math:
+            return super().boundingRect()
+        size = math.viewBoxF().size()
+        return QRectF(0, 0, size.width() + 2 * self.MARGIN, size.height() + 2 * self.MARGIN)
+
+    def shape(self):
+        path = QPainterPath()
+        path.addRect(self.boundingRect())
+        return path
+
+    def paint(self, painter, option, widget):
+        math = self.math()
+        if not math:
+            super().paint(painter, option, widget)
+            return
+        m = self.MARGIN
+        math.render(painter, self.boundingRect().adjusted(m, m, -m, -m))
+        if self.isSelected():
+            painter.setPen(QPen(QColor(255, 0, 0), 1, Qt.DashLine))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(self.boundingRect().adjusted(1, 1, -1, -1))
+
     def start_editing(self):
+        self.prepareGeometryChange()
         self.setTextInteractionFlags(Qt.TextEditorInteraction)
         self.setFocus()
         cursor = self.textCursor()
@@ -1290,10 +1331,11 @@ class TextItem(QGraphicsTextItem):
         super().mouseDoubleClickEvent(event)
 
     def focusOutEvent(self, event):
+        self.prepareGeometryChange()
         self.setTextInteractionFlags(Qt.NoTextInteraction)
         super().focusOutEvent(event)
         if self.scene():
-            self.scene().views()[0].commit()
+            self.scene().views()[0].label_edited(self.toPlainText())
 
     def get_tikz_code(self):
         text = self.toPlainText().replace("\n", r" \\ ")

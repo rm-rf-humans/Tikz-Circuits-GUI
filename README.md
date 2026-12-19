@@ -29,6 +29,9 @@ No need to pick a tool first:
 
 Parts and labels can be dragged with any tool active; there is no need to switch to Select.
 
+## Math in labels
+Put LaTeX math between `$` signs in a text label and it is drawn on the canvas, e.g. `$F = \overline{A \cdot B} \oplus C_{in}$`. Double-click to edit the source. The export contains exactly what you typed.
+
 ## Shortcuts
 Single keys work while the canvas has focus (click it once).
 

@@ -39,6 +39,17 @@ COMPONENT_TYPES = GATE_TYPES + TERMINAL_TYPES + list(BLOCK_SPECS)
 
 GRID = 25  # pins sit on multiples of this around a part's origin, so snapped parts always line up
 
+# Key -> (part, part with Shift)
+COMPONENT_KEYS = {
+    Qt.Key_A: ("AND", "NAND"),
+    Qt.Key_O: ("OR", "NOR"),
+    Qt.Key_X: ("XOR", "XNOR"),
+    Qt.Key_N: ("NOT", "BUF"),
+    Qt.Key_I: ("INPUT", "OUTPUT"),
+    Qt.Key_F: ("D FF", "JK FF"),
+    Qt.Key_M: ("MUX 2:1", "MUX 4:1"),
+}
+
 # TikZ "X gate US" input-to-output length = minimum width + this offset (pt), measured with pdflatex.
 TIKZ_GATE_LENGTH_OFFSET_PT = {"and": 0.4, "or": -4.16, "xor": 2.22, "nand": 4.6,
                               "nor": 0.01, "xnor": 6.39, "not": -1.79, "buffer": -5.49}
@@ -77,6 +88,14 @@ def snap_dragged(item, pos):
     if not item.scene():
         return pos
     return item.scene().views()[0].snap_position_to_grid(pos, len(item.scene().selectedItems()) <= 1)
+
+
+def shortcut_hint(component_type):
+    """' (Shift+A)' for parts that have a key, else ''."""
+    for key, parts in COMPONENT_KEYS.items():
+        if component_type in parts:
+            return f" ({'Shift+' if parts.index(component_type) else ''}{chr(key)})"
+    return ""
 
 
 def tikz_label(label):
@@ -453,6 +472,10 @@ class CircuitCanvas(QGraphicsView):
                 super().keyPressEvent(event)
         elif key == Qt.Key_Escape:
             self.escape()
+        elif key in COMPONENT_KEYS:
+            self.set_tool(COMPONENT_KEYS[key][shift])
+        elif key in (Qt.Key_V, Qt.Key_W, Qt.Key_T):
+            self.set_tool({Qt.Key_V: "select", Qt.Key_W: "wire", Qt.Key_T: "text"}[key])
         elif key == Qt.Key_R:
             self.toggle_rulers() if shift else self.rotate_selected()
         elif key == Qt.Key_G:
@@ -1375,7 +1398,7 @@ class ToolPanel(QWidget):
 
         for gate in GATE_TYPES:
             btn = QPushButton(gate)
-
+            btn.setToolTip(gate + shortcut_hint(gate))
             btn.clicked.connect(lambda checked, g=gate: self.tool_selected.emit(g))
             gates_layout.addWidget(btn)
 
@@ -1386,6 +1409,7 @@ class ToolPanel(QWidget):
         digital_layout = QVBoxLayout(digital_page)
         for component in TERMINAL_TYPES + list(BLOCK_SPECS):
             btn = QPushButton(component)
+            btn.setToolTip(component + shortcut_hint(component))
             btn.clicked.connect(lambda checked, c=component: self.tool_selected.emit(c))
             digital_layout.addWidget(btn)
         digital_layout.addStretch()
@@ -1554,6 +1578,7 @@ class LaTeXCircuitDesigner(QMainWindow):
         self.tool_panel.tool_selected.connect(self.canvas.set_tool)
         self.canvas.tool_panel = self.tool_panel
         self.canvas.message.connect(self.statusBar().showMessage)
+        self.canvas.tool_changed.connect(self.main_toolbar.show_tool)
         self.canvas.set_tool("select")
         self.code_viewer.export_pdf_requested = self.export_pdf
         self.code_viewer.update_code_requested = lambda: self.code_viewer.set_code(self.canvas.get_all_tikz_code())

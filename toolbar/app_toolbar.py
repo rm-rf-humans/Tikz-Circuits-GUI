@@ -9,19 +9,23 @@ class HorizontalActionsToolbar(QToolBar):
 
     def _create_actions(self):
         self.select_action = QAction("Select", self.parent_window)
-        self.select_action.setShortcut('Ctrl+A')
+        self.select_action.setToolTip("Select (V or Esc)")
         self.select_action.triggered.connect(lambda: self.parent_window.canvas.set_tool("select"))
         self.addAction(self.select_action)
 
         self.wire_action = QAction("Wire", self.parent_window)
-        self.wire_action.setShortcut('Ctrl+W') # Changed from Ctrl+w for consistency
+        self.wire_action.setToolTip("Wire (W). You can also drag from any pin with any tool")
         self.wire_action.triggered.connect(lambda: self.parent_window.canvas.set_tool("wire"))
         self.addAction(self.wire_action)
 
         self.text_action = QAction("Text", self.parent_window)
-        self.text_action.setShortcut('Ctrl+T')
+        self.text_action.setToolTip("Text (T)")
         self.text_action.triggered.connect(lambda: self.parent_window.canvas.set_tool("text"))
         self.addAction(self.text_action)
+
+        self.tool_actions = {"select": self.select_action, "wire": self.wire_action, "text": self.text_action}
+        for action in self.tool_actions.values():
+            action.setCheckable(True)
 
         self.addSeparator()
 
@@ -49,7 +53,7 @@ class HorizontalActionsToolbar(QToolBar):
         self.export_pdf_action = QAction("Export PDF", self.parent_window)
         self.export_pdf_action.triggered.connect(self.parent_window.export_pdf)
         self.addAction(self.export_pdf_action)
-        
+
         self.export_tex_action = QAction("Export .tex", self.parent_window)
         self.export_tex_action.triggered.connect(self.parent_window.export_complete_document)
         self.addAction(self.export_tex_action)
@@ -57,11 +61,12 @@ class HorizontalActionsToolbar(QToolBar):
         self.addSeparator()
 
         self.delete_action = QAction("Delete", self.parent_window)
-        self.delete_action.setShortcut('Delete') # Standard shortcut
+        self.delete_action.setShortcuts(['Delete', 'Backspace'])  # Mac keyboards only have Backspace
         self.delete_action.triggered.connect(self.parent_window.delete_selected)
         self.addAction(self.delete_action)
 
         self.rotate_action = QAction("Rotate Gate", self.parent_window) # New Action
+        self.rotate_action.setToolTip("Rotate Gate (R)")
         self.rotate_action.setShortcut('Ctrl+R')
         self.addAction(self.rotate_action)
 
@@ -74,3 +79,8 @@ class HorizontalActionsToolbar(QToolBar):
         action.setShortcut(shortcut)
         action.triggered.connect(slot)
         return action
+
+    def show_tool(self, tool):
+        """Press in the button of the active tool; none while placing parts"""
+        for name, action in self.tool_actions.items():
+            action.setChecked(name == tool)

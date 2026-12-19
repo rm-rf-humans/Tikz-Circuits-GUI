@@ -195,6 +195,12 @@ double_click((100, 50))
 assert not c.connecting and len(all_of(g.WireItem)) == 1
 
 # Keys: parts, Shift variants, Esc, typing into a label
+key(Qt.Key_A)
+assert c.current_tool == "AND"
+key(Qt.Key_A, Qt.ShiftModifier)
+assert c.current_tool == "NAND"
+key(Qt.Key_Escape)
+assert c.current_tool == "select"
 c.set_tool("text")
 click((-200, -200))
 label = all_of(g.TextItem)[0]

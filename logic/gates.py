@@ -10,7 +10,7 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QHBoxLayout
                              QFormLayout, QComboBox, QGraphicsEllipseItem, QGraphicsPolygonItem,
                              QGraphicsPathItem, QGridLayout, QFrame, QInputDialog)
 from PyQt5.QtCore import Qt, QEvent, QRect, QRectF, QPointF, pyqtSignal, QTimer, QLineF
-from PyQt5.QtGui import QPen, QBrush, QColor, QFont, QPainter, QPixmap, QPolygonF, QPainterPath, QPainterPathStroker, QTransform, QFontInfo
+from PyQt5.QtGui import QPen, QBrush, QColor, QFont, QPainter, QPixmap, QPolygonF, QPainterPath, QPainterPathStroker, QTransform, QFontInfo, QFontMetricsF
 from pylatex import Document, Command, NoEscape
 
 
@@ -1226,7 +1226,21 @@ class TerminalItem(GateItem):
 
     def __init__(self, terminal_type, x, y, label):
         super().__init__(terminal_type, x, y, 0 if terminal_type == "INPUT" else 1)
+        self.set_label(label)
+
+    FONT = ("Arial", 9)
+
+    def math(self):
+        """Renderer if the label contains LaTeX math, else None"""
+        return render(self.label, QFontInfo(QFont(*self.FONT)).pixelSize(), shade(1).name())
+
+    def set_label(self, label):
+        self.prepareGeometryChange()
         self.label = label
+        math = self.math()
+        text = math.viewBoxF() if math else QFontMetricsF(QFont(*self.FONT)).boundingRect(label)
+        self.width, self.height = max(50, text.width() + 24), max(20, text.height())
+        self.update()
 
     def size(self):
         return 50, 20
@@ -1248,18 +1262,21 @@ class TerminalItem(GateItem):
     def draw_shape(self, painter):
         a, b = self.lead()
         painter.drawLine(a, b)
-        painter.setFont(QFont("Arial", 9))
-        if self.gate_type == "INPUT":
-            painter.drawText(QRectF(-50, -10, 28, 20), Qt.AlignRight | Qt.AlignVCenter, self.label)
-        else:
-            painter.drawText(QRectF(22, -10, 28, 20), Qt.AlignLeft | Qt.AlignVCenter, self.label)
+        is_input = self.gate_type == "INPUT"
+        math = self.math()
+        if math:
+            size = math.viewBoxF().size()
+            math.render(painter, QRectF(QPointF(-22 - size.width() if is_input else 22, -size.height() / 2), size))
+            return
+        painter.setFont(QFont(*self.FONT))
+        room = QRectF(-self.width if is_input else 22, -10, self.width - 22, 20)
+        painter.drawText(room, (Qt.AlignRight if is_input else Qt.AlignLeft) | Qt.AlignVCenter, self.label)
 
     def mouseDoubleClickEvent(self, event):
         text, ok = QInputDialog.getText(None, "Rename", "Label:", text=self.label)
         if ok:
-            self.label = text
-            self.update()
-            self.scene().views()[0].commit()
+            self.set_label(text)
+            self.scene().views()[0].label_edited(text)
 
     def get_tikz_code(self, terminal_id):
         a, b = self.lead()

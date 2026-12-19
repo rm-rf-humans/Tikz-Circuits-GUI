@@ -265,6 +265,9 @@ key(Qt.Key_Escape)
 for text, drawn in (("plain", False), (r"costs \$5 and \$6", False), (r"$\frac{a$", False), ("$x", False), ("", False),
                     (r"$\land \lor \lnot \neg \oplus \odot \bar{A} \frac{a}{b}$", True), ("two\n$x_1$ lines", True)):
     assert bool(g.render(text, 13, "#e6e6e6")) == drawn, text
+pin = g.make_component("INPUT", 0, 0, label="$A_0$")
+assert pin.math() and pin.width == 50
+assert g.make_component("OUTPUT", 0, 0, label="a long plain name").width > 60
 c.set_tool("select")
 
 # Zoom (clamped), rulers and guides

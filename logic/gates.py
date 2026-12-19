@@ -647,8 +647,8 @@ class GateItem(QGraphicsItem):
         """Draw AND gate shape"""
         path = QPainterPath()
         path.moveTo(0, -self.height/2)
-        path.lineTo(self.width/2, -self.height/2)
-        path.arcTo(self.width/2 - self.height/2, -self.height/2, self.height, self.height, 90, -180)
+        path.lineTo(self.width - self.height/2, -self.height/2)
+        path.arcTo(self.width - self.height, -self.height/2, self.height, self.height, 90, -180)
         path.lineTo(0, self.height/2)
         path.closeSubpath()
         painter.drawPath(path)

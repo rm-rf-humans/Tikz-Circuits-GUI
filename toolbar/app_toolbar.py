@@ -1,3 +1,4 @@
+from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import QToolBar, QAction
 
 class HorizontalActionsToolbar(QToolBar):
@@ -63,3 +64,13 @@ class HorizontalActionsToolbar(QToolBar):
         self.rotate_action = QAction("Rotate Gate", self.parent_window) # New Action
         self.rotate_action.setShortcut('Ctrl+R')
         self.addAction(self.rotate_action)
+
+        # Menu-only actions (Edit menu)
+        self.undo_action = self._menu_action("Undo", QKeySequence.Undo, lambda: self.parent_window.canvas.undo())
+        self.redo_action = self._menu_action("Redo", QKeySequence.Redo, lambda: self.parent_window.canvas.redo())
+
+    def _menu_action(self, text, shortcut, slot):
+        action = QAction(text, self.parent_window)
+        action.setShortcut(shortcut)
+        action.triggered.connect(slot)
+        return action

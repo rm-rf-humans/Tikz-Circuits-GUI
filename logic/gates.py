@@ -16,6 +16,7 @@ from pylatex import Document, Command, NoEscape
 
 from rulers import RulerManager
 from toolbar.app_toolbar import HorizontalActionsToolbar
+from logic.router import route, segment_hits
 
 PX_PER_CM = 50  # scene pixels per TikZ centimetre
 PT_PER_CM = 28.4528
@@ -53,6 +54,31 @@ def tikz_angle(angle):
     return (-angle) % 360
 
 
+def xy(p):
+    """QPointF -> plain (x, y), without the rounding noise of rotations."""
+    return round(p.x(), 2) + 0.0, round(p.y(), 2) + 0.0
+
+
+def polyline(points):
+    return QPolygonF([QPointF(x, y) for x, y in points])
+
+
+def unit(a, b):
+    """Direction of the axis-aligned segment a-b."""
+    return (b[0] > a[0]) - (b[0] < a[0]), (b[1] > a[1]) - (b[1] < a[1])
+
+
+def on_segment(p, a, b):
+    return min(a[0], b[0]) <= p[0] <= max(a[0], b[0]) and min(a[1], b[1]) <= p[1] <= max(a[1], b[1])
+
+
+def snap_dragged(item, pos):
+    """Grid-snap an item that is being moved. Groups skip the guides so they keep their shape."""
+    if not item.scene():
+        return pos
+    return item.scene().views()[0].snap_position_to_grid(pos, len(item.scene().selectedItems()) <= 1)
+
+
 def tikz_label(label):
     return r"$\overline{Q}$" if label == "Q'" else label
 
@@ -68,6 +94,9 @@ def make_component(component_type, x, y, inputs=2, label=""):
 
 class CircuitCanvas(QGraphicsView):
     """Enhanced canvas with better connection handling"""
+
+    message = pyqtSignal(str)       # hint or problem for the status bar
+    tool_changed = pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
@@ -86,6 +115,10 @@ class CircuitCanvas(QGraphicsView):
         self.connecting = False
         self.start_connection_point = None
         self.preview_wire = None
+        self.wire_has_corners = False  # corners placed since the current wire was started
+        self.hot_point = None          # highlighted pin/junction under the mouse
+        self.press_pos = None          # where the left button went down, to tell clicks from drags
+        self.pressed_junction = None
         self.tool_panel = None  # set by the main window; supplies input count / label for new parts
 
         # Set scene size
@@ -100,6 +133,10 @@ class CircuitCanvas(QGraphicsView):
 
         self.ruler_manager = RulerManager(self)
         self.rulers_enabled = True
+
+        self.loading = False
+        self.history = [self.get_state()]
+        self.history_index = 0
 
     def drawBackground(self, painter, rect):
         """Draw grid background"""
@@ -126,7 +163,7 @@ class CircuitCanvas(QGraphicsView):
 
         super().drawBackground(painter, rect)
 
-    def snap_position_to_grid(self, pos):
+    def snap_position_to_grid(self, pos, to_guides=True):
         # First snap to grid if enabled
         if self.snap_to_grid_enabled:
             x = round(pos.x() / self.grid_size) * self.grid_size
@@ -134,140 +171,452 @@ class CircuitCanvas(QGraphicsView):
             pos = QPointF(x, y)
 
         # Then snap to guides if enabled and ruler_manager exists
-        if hasattr(self, 'ruler_manager') and self.ruler_manager:
+        if to_guides and hasattr(self, 'ruler_manager') and self.ruler_manager:
             pos = self.ruler_manager.get_snap_position(pos)
 
         return pos
 
     def set_tool(self, tool):
         """Set the current drawing tool"""
-        self.current_tool = tool
         self.cancel_connection()
-        if tool == "select":
-            self.setDragMode(QGraphicsView.RubberBandDrag)
-        else:
-            self.setDragMode(QGraphicsView.NoDrag)
+        self.current_tool = tool
+        self.setDragMode(QGraphicsView.RubberBandDrag if tool == "select" else QGraphicsView.NoDrag)
+        self.setFocus()  # single-key shortcuts work right after clicking a tool button
+        self.tool_changed.emit(tool)
+        self.show_hint()
 
-    def cancel_connection(self):
-        """Cancel current connection operation"""
+    def show_hint(self):
+        if self.connecting:
+            hint = "Click a pin or wire to connect  |  click empty space to add a corner  |  double-click to end here  |  Esc to cancel"
+        elif self.current_tool == "select":
+            hint = "Drag from any pin to draw a wire  |  double-click a wire to branch from it  |  R rotates"
+        elif self.current_tool == "wire":
+            hint = "Click a pin or a wire to start  |  Esc to stop"
+        else:
+            hint = f"Click to place: {self.current_tool}  |  Esc to stop"
+        self.message.emit(hint)
+
+    # --- finding things under the mouse -------------------------------------------------
+
+    def point_near(self, view_pos, radius):
+        """Closest pin or junction within `radius` screen pixels."""
+        pos = self.mapToScene(view_pos)
+        r = radius / self.transform().m11()
+        found = [(QLineF(pos, i.get_scene_pos()).length(), n, i)
+                 for n, i in enumerate(self.scene.items(QRectF(pos.x() - r, pos.y() - r, 2 * r, 2 * r)))
+                 if isinstance(i, WirePoint)]
+        distance, _, point = min(found, default=(None, 0, None))
+        return point if point and distance <= r else None
+
+    def wire_near(self, view_pos):
+        r = 5
+        for item in self.items(QRect(view_pos.x() - r, view_pos.y() - r, 2 * r + 1, 2 * r + 1)):
+            if isinstance(item, WireItem):
+                return item
+        return None
+
+    def set_hot_point(self, point):
+        """Highlight the pin the mouse would grab: green, or red if the wire can't go there."""
+        if self.hot_point:
+            self.hot_point.set_highlight(None)
+        self.hot_point = point
+        if point:
+            start = self.start_connection_point
+            refused = point is not start and self.connection_error(start, point) if self.connecting else False
+            point.set_highlight(QColor(255, 90, 90) if refused else QColor(100, 255, 100))
+
+    # --- drawing wires ------------------------------------------------------------------
+
+    def begin_wire(self, point=None, wire=None, scene_pos=None):
+        """Start a wire at a pin/junction, or branch off the middle of `wire`."""
+        if isinstance(point, ConnectionPoint) and point.point_type == 'input' and point.connected_wires:
+            self.message.emit("This input already has a wire. Delete that wire first, or branch from it.")
+            return
+        self.commit()  # what Esc goes back to
+        if wire:
+            point = self.split_wire(wire, scene_pos)
+        self.start_connection_point = point
+        self.connecting = True
+        self.wire_has_corners = False
+        self.preview_wire = PreviewWire(point.get_scene_pos())
+        self.scene.addItem(self.preview_wire)
+        self.show_hint()
+
+    def stop_preview(self):
         if self.preview_wire:
             self.scene.removeItem(self.preview_wire)
             self.preview_wire = None
         self.connecting = False
         self.start_connection_point = None
+        self.set_hot_point(None)
 
-    def item_near(self, view_pos, types):
-        """Topmost item of the given types within a few pixels of view_pos (pins are tiny)."""
-        r = 5
-        for item in self.items(QRect(view_pos.x() - r, view_pos.y() - r, 2 * r + 1, 2 * r + 1)):
-            if isinstance(item, types):
-                return item
-        return None
+    def finish_wire(self):
+        self.stop_preview()
+        self.commit()
+        self.show_hint()
 
-    def wire_target(self, scene_pos):
-        """Where the wire being drawn ends for this mouse position.
+    def cancel_connection(self):
+        """Drop the wire being drawn, including corners already placed"""
+        if self.connecting:
+            self.stop_preview()
+            if self.get_state() != self.history[self.history_index]:
+                self.load_state(self.history[self.history_index])
+            self.show_hint()
 
-        Shift: orthogonal from the start point. Shift+Ctrl: also snap the free axis to the grid.
-        The locked axis is never snapped, so the wire stays straight even from off-grid pins.
-        """
-        modifiers = QApplication.keyboardModifiers()
-        if not (modifiers & Qt.ShiftModifier):
-            return scene_pos
-        start = self.start_connection_point.get_scene_pos()
-        snapped = self.snap_position_to_grid(scene_pos) if modifiers & Qt.ControlModifier else scene_pos
-        if abs(scene_pos.x() - start.x()) > abs(scene_pos.y() - start.y()):
-            return QPointF(snapped.x(), start.y())
-        return QPointF(start.x(), snapped.y())
-
-    def split_wire(self, wire, scene_pos):
-        """Insert a junction into `wire` at its point closest to scene_pos and return it."""
-        a = wire.start_connection.get_scene_pos()
-        b = wire.end_connection.get_scene_pos()
-        d = b - a
-        length_sq = d.x() ** 2 + d.y() ** 2
-        t = 0.0 if length_sq == 0 else QPointF.dotProduct(scene_pos - a, d) / length_sq
-        p = QLineF(a, b).pointAt(max(0.0, min(1.0, t)))
-
-        junction = JunctionPoint(p.x(), p.y())
-        self.scene.addItem(junction)
-        end = wire.end_connection
-        wire.prepareGeometryChange()
-        end.remove_wire(wire)
-        wire.end_connection = junction
-        junction.add_wire(wire)
-        self.scene.addItem(WireItem(junction, end))
-        return junction
-
-    def mousePressEvent(self, event):
-        if self.current_tool == "select":
-            super().mousePressEvent(event)
-        elif self.current_tool == "wire":
-            if event.button() == Qt.RightButton:
-                self.cancel_connection()
-            elif event.button() == Qt.LeftButton:
-                self.handle_wire_click(event.pos())
-        elif self.current_tool == "text":
-            if event.button() == Qt.LeftButton:
-                if isinstance(self.itemAt(event.pos()), TextItem):
-                    super().mousePressEvent(event)
-                    return
-                text = TextItem("Text", self.mapToScene(event.pos()))
-                self.scene.addItem(text)
-                text.start_editing()
-        elif self.current_tool in COMPONENT_TYPES:
-            if event.button() == Qt.LeftButton:
-                snapped_pos = self.snap_position_to_grid(self.mapToScene(event.pos()))
-                inputs, label = 2, ""
-                if self.tool_panel:
-                    inputs = int(self.tool_panel.inputs_combo.currentText())
-                    label = self.tool_panel.value_edit.text().strip()
-                if self.current_tool in TERMINAL_TYPES and not label:
-                    label = self.next_terminal_label(self.current_tool)
-                self.scene.addItem(make_component(self.current_tool, snapped_pos.x(), snapped_pos.y(), inputs, label))
-
-    def next_terminal_label(self, terminal_type):
-        count = sum(isinstance(i, TerminalItem) and i.gate_type == terminal_type for i in self.scene.items())
-        if terminal_type == "INPUT":
-            return chr(ord("A") + count) if count < 26 else f"X{count}"
-        return "F" if count == 0 else f"F{count}"
-
-    def handle_wire_click(self, view_pos):
+    def handle_wire_click(self, view_pos, dropped=False):
+        """One click while wiring. `dropped`: the end of a drag, which only ever connects."""
         scene_pos = self.mapToScene(view_pos)
-        point = self.item_near(view_pos, (ConnectionPoint, JunctionPoint))
-        wire = None if point else self.item_near(view_pos, WireItem)
+        point = self.point_near(view_pos, 12)
+        wire = None if point else self.wire_near(view_pos)
 
         if not self.connecting:
-            if wire:  # start a branch from the middle of an existing wire
-                point = self.split_wire(wire, scene_pos)
-            if point and self.can_start_from(point):
-                self.start_connection_point = point
-                self.connecting = True
-                self.preview_wire = PreviewWire(point, point.get_scene_pos())
-                self.scene.addItem(self.preview_wire)
+            if point or wire:
+                self.begin_wire(point, wire, scene_pos)
             return
 
-        target = self.wire_target(scene_pos)
         start = self.start_connection_point
-        if wire and start not in (wire.start_connection, wire.end_connection):
-            point = self.split_wire(wire, target)  # T-junction onto an existing wire
-
-        if point:
-            if point is not start and self.is_valid_connection(start, point):
-                self.scene.addItem(WireItem(start, point))
-            self.cancel_connection()
+        if point is start:
+            if not dropped:
+                self.finish_wire()
             return
+        if wire and wire.start_connection not in self.net(start):
+            if self.would_short(start, wire.start_connection):
+                self.message.emit("Can't connect: that would join two outputs together.")
+                return
+            point = self.split_wire(wire, scene_pos)  # T-junction onto an existing wire
+        if point:
+            error = self.connection_error(start, point)
+            if error:
+                self.message.emit(f"Can't connect: {error}.")
+                return  # keep the wire going so another pin can be picked
+            self.scene.addItem(WireItem(start, point))
+            self.finish_wire()
+            return
+        if dropped:
+            return  # released over nothing: the wire keeps following the mouse
 
-        # Empty space: drop a bend junction and keep drawing from it
-        junction = JunctionPoint(target.x(), target.y())
+        corner = self.snap_position_to_grid(scene_pos)
+        if corner == start.get_scene_pos():
+            return
+        junction = JunctionPoint(corner.x(), corner.y())
         self.scene.addItem(junction)
         self.scene.addItem(WireItem(start, junction))
         self.start_connection_point = junction
-        self.preview_wire.prepareGeometryChange()
-        self.preview_wire.start_point = junction
-        self.preview_wire.update_end_pos(target)
+        self.wire_has_corners = True
+        self.update_preview(view_pos)
 
-    def can_start_from(self, point):
-        return not (isinstance(point, ConnectionPoint) and point.point_type == 'input' and point.connected_wires)
+    def update_preview(self, view_pos):
+        point = self.point_near(view_pos, 12)
+        end = point or self.snap_position_to_grid(self.mapToScene(view_pos))
+        if end != self.preview_wire.end:
+            self.preview_wire.set_route(end, self.find_route(self.start_connection_point, end))
+
+    def split_wire(self, wire, scene_pos):
+        """Insert a junction into `wire` at its point closest to scene_pos and return it."""
+        points = wire.points
+        snapped = self.snap_position_to_grid(scene_pos)
+        best = None
+        for k, (a, b) in enumerate(zip(points, points[1:])):
+            # segments are axis-aligned, so clamping each coordinate projects onto them
+            x = min(max(scene_pos.x(), min(a[0], b[0])), max(a[0], b[0]))
+            y = min(max(scene_pos.y(), min(a[1], b[1])), max(a[1], b[1]))
+            distance = math.hypot(scene_pos.x() - x, scene_pos.y() - y)
+            if best is None or distance < best[0]:
+                # along the segment prefer a grid position
+                x = min(max(snapped.x(), min(a[0], b[0])), max(a[0], b[0]))
+                y = min(max(snapped.y(), min(a[1], b[1])), max(a[1], b[1]))
+                best = (distance, k, (x, y))
+        _, k, p = best
+
+        junction = JunctionPoint(*p)
+        self.scene.addItem(junction)
+        end = wire.end_connection
+        end.remove_wire(wire)
+        wire.end_connection = junction
+        junction.add_wire(wire)
+        # both halves keep the path that was there
+        wire.set_points(points[:k + 1] + [p])
+        self.scene.addItem(WireItem(junction, end, [p] + points[k + 1:]))
+        return junction
+
+    def find_route(self, start, end, wire=None):
+        """Path from a pin/junction to another one, or to a free scene position."""
+        own_net = self.net(start)
+        own, other = [], []
+        # At a pin, wires share the trunk. At a junction the user chose the spot: leave the trunk right there.
+        trunk = [w for p in (start, end) if isinstance(p, JunctionPoint) for w in p.connected_wires]
+        for item in self.scene.items():
+            # wires still waiting for their own route are skipped, they will route around this one
+            if isinstance(item, WireItem) and item is not wire and item.cached_points:
+                (own if item.start_connection in own_net and item not in trunk else other).append(item.cached_points)
+        is_point = isinstance(end, WirePoint)
+        return route(xy(start.get_scene_pos()), xy(end.get_scene_pos() if is_point else end),
+                     start.direction(), end.direction() if is_point else None,
+                     self.part_rects(), own, other, self.grid_size)
+
+    def part_rects(self):
+        return [item.obstacle() for item in self.scene.items() if isinstance(item, GateItem)]
+
+    # --- mouse and keyboard ---------------------------------------------------------------
+
+    def mousePressEvent(self, event):
+        pos = event.pos()
+        self.press_pos = self.pressed_junction = None
+        if event.button() == Qt.RightButton and (self.connecting or self.current_tool != "select"):
+            self.escape()
+            return
+        if event.button() == Qt.LeftButton:
+            if self.connecting or self.current_tool == "wire":
+                was_connecting = self.connecting
+                self.handle_wire_click(pos)
+                if self.connecting and not was_connecting:
+                    self.press_pos = pos
+                return
+            point = self.point_near(pos, 8)
+            if isinstance(point, ConnectionPoint):  # any tool: pressing a pin starts a wire
+                self.begin_wire(point)
+                self.press_pos = pos
+                return
+            if self.current_tool == "select":
+                self.pressed_junction = point  # click = wire from it, drag = move it
+                self.press_pos = pos
+            elif self.current_tool == "text":
+                if not isinstance(self.itemAt(pos), TextItem):
+                    text = TextItem("Text", self.mapToScene(pos))
+                    self.scene.addItem(text)
+                    text.start_editing()
+                    return
+            elif self.current_tool in COMPONENT_TYPES:
+                self.place_component(self.mapToScene(pos))
+                return
+        if self.current_tool in ("select", "text"):
+            super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        dragged = self.press_pos is not None and \
+            (event.pos() - self.press_pos).manhattanLength() >= QApplication.startDragDistance()
+        junction, self.press_pos, self.pressed_junction = self.pressed_junction, None, None
+        if self.connecting:
+            if dragged:
+                self.handle_wire_click(event.pos(), dropped=True)
+            return
+        super().mouseReleaseEvent(event)
+        if junction and not dragged and junction.scene() and not event.modifiers():
+            self.begin_wire(junction)
+        else:
+            self.commit()
+
+    def mouseDoubleClickEvent(self, event):
+        if self.connecting:
+            if self.wire_has_corners:
+                self.finish_wire()
+            return
+        if self.current_tool not in ("select", "text") or event.button() != Qt.LeftButton:
+            return  # the second press of a double-click must not place a second part
+        if self.point_near(event.pos(), 8):
+            return
+        wire = self.wire_near(event.pos())
+        if wire and self.current_tool == "select":
+            self.begin_wire(wire=wire, scene_pos=self.mapToScene(event.pos()))
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.connecting:
+            self.update_preview(event.pos())
+        if not event.buttons() or self.connecting:
+            point = self.point_near(event.pos(), 12 if self.connecting else 8)
+            if point is not self.hot_point:
+                self.set_hot_point(point)
+        super().mouseMoveEvent(event)
+
+    def keyPressEvent(self, event):
+        """Handle key presses"""
+        focus = self.scene.focusItem()
+        if isinstance(focus, TextItem) and focus.is_editing():
+            if event.key() == Qt.Key_Escape:
+                focus.clearFocus()
+            else:
+                super().keyPressEvent(event)  # typing into a text label
+            return
+
+        key = event.key()
+        shift = bool(event.modifiers() & Qt.ShiftModifier)
+        if event.modifiers() & Qt.ControlModifier:
+            if key in (Qt.Key_Plus, Qt.Key_Equal):
+                self.zoom(1.25)
+            elif key == Qt.Key_Minus:
+                self.zoom(0.8)
+            elif key == Qt.Key_0:
+                self.reset_zoom()
+            else:
+                super().keyPressEvent(event)
+        elif key == Qt.Key_Escape:
+            self.escape()
+        elif key == Qt.Key_R:
+            self.toggle_rulers() if shift else self.rotate_selected()
+        elif key == Qt.Key_G:
+            self.toggle_grid_display()
+        else:
+            super().keyPressEvent(event)
+
+    def escape(self):
+        """Back out one step: the wire being drawn, then the tool, then the selection."""
+        if self.connecting:
+            self.cancel_connection()
+        elif self.current_tool != "select":
+            self.set_tool("select")
+        else:
+            self.scene.clearSelection()
+
+    # --- editing --------------------------------------------------------------------------
+
+    def place_component(self, scene_pos):
+        pos = self.snap_position_to_grid(scene_pos)
+        inputs, label = 2, ""
+        if self.tool_panel:
+            inputs = int(self.tool_panel.inputs_combo.currentText())
+            label = self.tool_panel.value_edit.text().strip()
+        if self.current_tool in TERMINAL_TYPES and not label:
+            label = self.next_terminal_label(self.current_tool)
+        self.scene.addItem(make_component(self.current_tool, pos.x(), pos.y(), inputs, label))
+
+    def next_terminal_label(self, terminal_type):
+        """First unused label: A, B, C... for inputs, F, F1, F2... for outputs."""
+        used = {i.label for i in self.scene.items() if isinstance(i, TerminalItem)}
+        names = [chr(c) for c in range(ord("A"), ord("Z") + 1) if chr(c) != "F"] if terminal_type == "INPUT" else ["F"]
+        prefix = "X" if terminal_type == "INPUT" else "F"
+        n = 1
+        while names[0] in used:
+            names.pop(0)
+            if not names:
+                names.append(f"{prefix}{n}")
+                n += 1
+        return names[0]
+
+    def rotate_selected(self):
+        parts = [i for i in self.scene.selectedItems() if isinstance(i, GateItem)]
+        for part in parts:
+            part.rotate_gate()
+        if parts:
+            self.commit()
+        else:
+            self.message.emit("Select a part first, then press R to rotate it.")
+
+    def delete_selected(self):
+        self.cancel_connection()
+        for item in self.scene.selectedItems():
+            if item.scene() is None:
+                continue  # already went together with something else
+            if isinstance(item, WireItem):
+                self.remove_wire(item)
+                continue
+            points = [item] if isinstance(item, JunctionPoint) else \
+                item.input_points + item.output_points if isinstance(item, GateItem) else []
+            for point in points:
+                for wire in list(point.connected_wires):
+                    if wire.scene():
+                        self.remove_wire(wire)
+            if item.scene():
+                self.scene.removeItem(item)
+        self.commit()
+
+    def remove_wire(self, wire):
+        """Remove a wire and whatever it leaves dangling, up to the next pin or branch."""
+        self.scene.removeItem(wire)
+        for point in (wire.start_connection, wire.end_connection):
+            point.remove_wire(wire)
+        for point in (wire.start_connection, wire.end_connection):
+            if isinstance(point, JunctionPoint) and point.scene():
+                if len(point.connected_wires) == 1:
+                    self.remove_wire(point.connected_wires[0])
+                elif not point.connected_wires:
+                    self.set_hot_point(None)
+                    self.scene.removeItem(point)
+
+    # --- undo history ---------------------------------------------------------------------
+
+    def get_state(self, items=None):
+        """Plain-data copy of the circuit (or of `items`), see add_state."""
+        everything = self.scene.items(Qt.AscendingOrder)
+        chosen = everything if items is None else [i for i in everything if i in items]
+        parts = [i for i in chosen if isinstance(i, GateItem)]
+        dots = [i for i in chosen if isinstance(i, JunctionPoint)]
+        refs = {dot: ("dot", n, 0) for n, dot in enumerate(dots)}
+        for n, part in enumerate(parts):
+            refs.update({p: ("in", n, p.index) for p in part.input_points})
+            refs.update({p: ("out", n, p.index) for p in part.output_points})
+        return {
+            "parts": [(p.gate_type, *xy(p.pos()), p.angle, p.num_inputs, getattr(p, "label", "")) for p in parts],
+            "dots": [xy(d.pos()) for d in dots],
+            "texts": [(t.toPlainText(), *xy(t.pos())) for t in chosen if isinstance(t, TextItem)],
+            "wires": [(refs[w.start_connection], refs[w.end_connection], tuple(w.points)) for w in chosen
+                      if isinstance(w, WireItem) and w.start_connection in refs and w.end_connection in refs],
+        }
+
+    def add_state(self, state, offset=0, select=False):
+        """Add everything in `state` to the canvas."""
+        parts, dots, added = [], [], []
+        for kind, x, y, angle, inputs, label in state["parts"]:
+            part = make_component(kind, x + offset, y + offset, inputs, label)
+            for _ in range(angle // 90):
+                part.rotate_gate()
+            parts.append(part)
+        for x, y in state["dots"]:
+            dots.append(JunctionPoint(x + offset, y + offset))
+        added = parts + dots + [TextItem(t, QPointF(x + offset, y + offset)) for t, x, y in state["texts"]]
+
+        def find(ref):
+            kind, n, index = ref
+            return dots[n] if kind == "dot" else \
+                (parts[n].input_points if kind == "in" else parts[n].output_points)[index]
+        for start, end, points in state["wires"]:
+            added.append(WireItem(find(start), find(end), [(x + offset, y + offset) for x, y in points]))
+        for item in added:
+            self.scene.addItem(item)
+            item.setSelected(select)
+
+    def load_state(self, state):
+        """Replace the circuit, keeping guides."""
+        self.set_hot_point(None)
+        self.loading = True  # removing a focused text must not record history
+        for item in self.scene.items():
+            if isinstance(item, (GateItem, WireItem, JunctionPoint, TextItem)):
+                self.scene.removeItem(item)
+        self.add_state(state)
+        self.loading = False
+
+    def commit(self):
+        """Record the circuit in the undo history if it changed."""
+        if self.loading or self.connecting:
+            return
+        rects = self.part_rects()
+        for wire in self.scene.items():
+            if isinstance(wire, WireItem) and any(
+                    segment_hits(p, q, r) for p, q in zip(wire.points, wire.points[1:]) for r in rects):
+                wire.update_position()  # a part was dropped on it: go around
+        state = self.get_state()
+        if state != self.history[self.history_index]:
+            # shortcut: 200 full snapshots, store diffs if circuits reach thousands of parts
+            self.history = self.history[:self.history_index + 1][-199:] + [state]
+            self.history_index = len(self.history) - 1
+
+    def undo(self):
+        self.step_history(-1)
+
+    def redo(self):
+        self.step_history(1)
+
+    def step_history(self, step):
+        if self.connecting:
+            self.cancel_connection()
+            return
+        self.commit()
+        if 0 <= self.history_index + step < len(self.history):
+            self.history_index += step
+            self.load_state(self.history[self.history_index])
+        else:
+            self.message.emit("Nothing to undo." if step < 0 else "Nothing to redo.")
 
     def toggle_rulers(self):
         if hasattr(self, 'ruler_manager') and self.ruler_manager:
@@ -311,66 +660,63 @@ class CircuitCanvas(QGraphicsView):
         super().resizeEvent(event)
         self.ruler_manager.update_rulers()
 
-    def mouseMoveEvent(self, event):
-        if self.connecting and self.preview_wire:
-            self.preview_wire.update_end_pos(self.wire_target(self.mapToScene(event.pos())))
-        super().mouseMoveEvent(event)
-
-    def keyPressEvent(self, event):
-        """Handle key presses"""
-        focus = self.scene.focusItem()
-        if isinstance(focus, TextItem) and focus.is_editing():
-            super().keyPressEvent(event)  # typing into a text label
-            return
-
-        ctrl = event.modifiers() & Qt.ControlModifier
-        if event.key() == Qt.Key_Escape:
-            self.cancel_connection()
-        elif ctrl and event.key() in (Qt.Key_Plus, Qt.Key_Equal):
-            self.zoom(1.25)
-        elif ctrl and event.key() == Qt.Key_Minus:
-            self.zoom(0.8)
-        elif ctrl and event.key() == Qt.Key_0:
-            self.reset_zoom()
-        elif event.key() == Qt.Key_G:
-            self.toggle_grid_display()
-        elif event.key() == Qt.Key_R and not ctrl:
-            self.toggle_rulers()
-        super().keyPressEvent(event)
-
-    def net_outputs(self, point):
-        """Output pins electrically connected to point through wires and junctions."""
-        seen, stack, outputs = {point}, [point], set()
+    def net(self, point):
+        """Every pin and junction electrically connected to point, itself included."""
+        seen, stack = {point}, [point]
         while stack:
-            p = stack.pop()
-            if isinstance(p, ConnectionPoint) and p.point_type == 'output':
-                outputs.add(p)
-            for wire in p.connected_wires:
+            for wire in stack.pop().connected_wires:
                 for q in (wire.start_connection, wire.end_connection):
-                    if q is not None and q not in seen:
+                    if q not in seen:
                         seen.add(q)
                         stack.append(q)
-        return outputs
+        return seen
 
-    def is_valid_connection(self, point1, point2):
-        """Enhanced connection validation"""
-        if point1 == point2:
-            return False
+    def would_short(self, point1, point2):
+        """Would joining these two nets tie two output pins together?"""
+        pins = self.net(point1) | self.net(point2)
+        return sum(isinstance(p, ConnectionPoint) and p.point_type == 'output' for p in pins) > 1
 
+    def connection_error(self, point1, point2):
+        """Why these two points can't be wired together, or "" if they can."""
         # An input pin takes exactly one wire, whether it comes from a pin or a junction
         for p in (point1, point2):
             if isinstance(p, ConnectionPoint) and p.point_type == 'input' and p.connected_wires:
-                return False
-
+                return "that input already has a wire"
+        if point2 in self.net(point1):
+            return "those are already connected"
         if isinstance(point1, ConnectionPoint) and isinstance(point2, ConnectionPoint):
-            if point1.point_type == point2.point_type or point1.parent_gate == point2.parent_gate:
-                return False
+            if point1.point_type == point2.point_type:
+                return f"both pins are {point1.point_type}s"
+        if self.would_short(point1, point2):
+            return "that would join two outputs together"
+        return ""
 
-        if any(point2 in (w.start_connection, w.end_connection) for w in point1.connected_wires):
-            return False  # already wired directly
+    def net_dots(self):
+        """Positions where 3+ wire directions of one net meet: the only places that get a dot."""
+        dots, done = [], set()
+        wires = [i for i in self.scene.items() if isinstance(i, WireItem)]
+        for first in wires:
+            if first.start_connection in done:
+                continue
+            net = self.net(first.start_connection)
+            done |= net
+            segments = [s for w in wires if w.start_connection in net for s in zip(w.points, w.points[1:]) if s[0] != s[1]]
+            arms = {p: set() for s in segments for p in s}
+            for pin in net:
+                if pin.direction():  # the pin's own lead counts as an arm
+                    arms.setdefault(xy(pin.get_scene_pos()), set()).add((-pin.direction()[0], -pin.direction()[1]))
+            for p, directions in arms.items():
+                for a, b in segments:
+                    if on_segment(p, a, b):
+                        directions.update(unit(p, q) for q in (a, b) if q != p)
+            dots += [p for p, directions in arms.items() if len(directions) >= 3]
+        return dots
 
-        # Never short two outputs together, even through junctions
-        return len(self.net_outputs(point1) | self.net_outputs(point2)) <= 1
+    def drawForeground(self, painter, rect):
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor(0, 0, 0)))
+        for x, y in self.net_dots():
+            painter.drawEllipse(QPointF(x, y), 4, 4)
 
     def component_ids(self, components):
         """TikZ node names: type name, numbered when the type is used more than once."""
@@ -385,9 +731,8 @@ class CircuitCanvas(QGraphicsView):
         """The tikzpicture environment for everything on the canvas."""
         items = self.scene.items()
         components = [i for i in items if isinstance(i, GateItem)]
-        wires = [i for i in items if isinstance(i, WireItem) and i.start_connection and i.end_connection]
-        # Bends need no dot; a dot marks a real connection of 3+ wires (T-junction)
-        dots = [i for i in items if isinstance(i, JunctionPoint) and len(i.connected_wires) >= 3]
+        wires = [i for i in items if isinstance(i, WireItem)]
+        dots = self.net_dots()
         texts = [i for i in items if isinstance(i, TextItem)]
 
         lines = ["\\begin{tikzpicture}[line cap=round, line join=round]"]
@@ -397,7 +742,7 @@ class CircuitCanvas(QGraphicsView):
             lines += [comp.get_tikz_code(ids[comp]) for comp in components]
         if dots:
             lines += ["    ", "    % Junctions"]
-            lines += [dot.get_tikz_code() for dot in dots]
+            lines += [f"    \\fill {tikz_point(QPointF(x, y))} circle (1.5pt);" for x, y in dots]
         if wires:
             lines += ["    ", "    % Connections"]
             lines += [wire.get_tikz_code() for wire in wires]
@@ -429,37 +774,28 @@ class CircuitCanvas(QGraphicsView):
         doc.append(NoEscape("\n".join(self.get_tikz_lines())))
         return doc
 
-class JunctionPoint(QGraphicsEllipseItem):
-    """Junction point for splitting connections"""
+class WirePoint(QGraphicsEllipseItem):
+    """Something a wire can end on: a pin of a part, or a junction."""
 
-    def __init__(self, x, y):
-        super().__init__(-4, -4, 8, 8)  # Slightly larger than connection points
-        self.setPos(x, y)
-
-        # Style - filled black circle
-        self.setPen(QPen(QColor(0, 0, 0), 2))
-        self.setBrush(QBrush(QColor(0, 0, 0)))
-
-        # Make it movable and selectable
-        self.setFlag(QGraphicsItem.ItemIsMovable, True)
-        self.setFlag(QGraphicsItem.ItemIsSelectable, True)
-        self.setFlag(QGraphicsItem.ItemSendsGeometryChanges, True)
-        self.setAcceptHoverEvents(True)
-
-        # Connected wires
+    def __init__(self, radius):
+        super().__init__(-radius, -radius, 2 * radius, 2 * radius)
+        self.setPen(QPen(QColor(100, 100, 100), 1))
+        self.setBrush(QBrush(QColor(200, 200, 200)))
         self.connected_wires = []
+        self.highlighted = False
 
-    def hoverEnterEvent(self, event):
-        self.setBrush(QBrush(QColor(100, 100, 100)))
-        super().hoverEnterEvent(event)
-
-    def hoverLeaveEvent(self, event):
-        self.setBrush(QBrush(QColor(0, 0, 0)))
-        super().hoverLeaveEvent(event)
+    def set_highlight(self, color):
+        """Enlarge and colour the point while the mouse would grab it; None to reset."""
+        self.highlighted = color is not None
+        self.setScale(2 if color else 1)
+        self.setBrush(QBrush(color or QColor(200, 200, 200)))
 
     def get_scene_pos(self):
-        """Get the absolute scene position of this junction point"""
         return self.mapToScene(QPointF(0, 0))
+
+    def direction(self):
+        """Unit vector a wire leaves in, None if any will do."""
+        return None
 
     def add_wire(self, wire):
         """Add a wire connected to this point"""
@@ -470,67 +806,51 @@ class JunctionPoint(QGraphicsEllipseItem):
         if wire in self.connected_wires:
             self.connected_wires.remove(wire)
 
-    def itemChange(self, change, value):
-        """Handle item changes (like position changes)"""
-        # Before the move: let wires invalidate their old area. After: redraw at the new one.
-        if change in (QGraphicsItem.ItemPositionChange, QGraphicsItem.ItemPositionHasChanged):
-            self.update_connected_wires()
-        return super().itemChange(change, value)
-
     def update_connected_wires(self):
-        """Update all wires connected to this junction"""
+        """Let all wires connected to this point find a new route"""
         for wire in self.connected_wires:
             wire.update_position()
 
-    def get_tikz_code(self):
-        """TikZ connection dot for this junction"""
-        return f"    \\fill {tikz_point(self.get_scene_pos())} circle (1.5pt);"
+
+class JunctionPoint(WirePoint):
+    """Corner, branch or loose end of a wire. The black dot of a branch is drawn by the canvas."""
+
+    def __init__(self, x, y):
+        super().__init__(4)
+        self.setPos(x, y)
+        self.setZValue(1)  # above its wires, or they would take the mouse press
+        self.setFlag(QGraphicsItem.ItemIsMovable, True)
+        self.setFlag(QGraphicsItem.ItemIsSelectable, True)
+        self.setFlag(QGraphicsItem.ItemSendsGeometryChanges, True)
+
+    def paint(self, painter, option, widget):
+        # a plain corner is just part of the wire until you point at it
+        if len(self.connected_wires) < 2 or self.highlighted or self.isSelected():
+            super().paint(painter, option, widget)
+
+    def itemChange(self, change, value):
+        """Handle item changes (like position changes)"""
+        if change == QGraphicsItem.ItemPositionChange:
+            value = snap_dragged(self, value)
+        elif change == QGraphicsItem.ItemPositionHasChanged:
+            self.update_connected_wires()
+        return super().itemChange(change, value)
 
 
-class ConnectionPoint(QGraphicsEllipseItem):
+class ConnectionPoint(WirePoint):
     """Visual connection point for gate inputs/outputs"""
 
     def __init__(self, parent_gate, point_type, index, x, y):
-        super().__init__(-3, -3, 6, 6)  # Small circle
+        super().__init__(3)
         self.parent_gate = parent_gate
         self.point_type = point_type  # 'input' or 'output'
         self.index = index
         self.setPos(x, y)
         self.setParentItem(parent_gate)
 
-        # Style
-        self.setPen(QPen(QColor(100, 100, 100), 1))
-        self.setBrush(QBrush(QColor(200, 200, 200)))
-
-        # Make it hoverable
-        self.setAcceptHoverEvents(True)
-        self.setFlag(QGraphicsItem.ItemIsSelectable, False)
-
-        # Connected wires
-        self.connected_wires = []
-
-    def hoverEnterEvent(self, event):
-        self.setBrush(QBrush(QColor(100, 255, 100)))
-        self.setPen(QPen(QColor(0, 200, 0), 2))
-        super().hoverEnterEvent(event)
-
-    def hoverLeaveEvent(self, event):
-        self.setBrush(QBrush(QColor(200, 200, 200)))
-        self.setPen(QPen(QColor(100, 100, 100), 1))
-        super().hoverLeaveEvent(event)
-
-    def get_scene_pos(self):
-        """Get the absolute scene position of this connection point"""
-        return self.mapToScene(QPointF(0, 0))
-
-    def add_wire(self, wire):
-        """Add a wire connected to this point"""
-        self.connected_wires.append(wire)
-
-    def remove_wire(self, wire):
-        """Remove a wire from this point"""
-        if wire in self.connected_wires:
-            self.connected_wires.remove(wire)
+    def direction(self):
+        out = self.parent_gate.get_rotation_transform().map(QPointF(-1 if self.point_type == 'input' else 1, 0))
+        return round(out.x()), round(out.y())
 
 
 class GateItem(QGraphicsItem):
@@ -592,6 +912,14 @@ class GateItem(QGraphicsItem):
                 yield QPointF(back, p.y()), QPointF(back, half if p.y() > 0 else -half)
             else:
                 yield p, QPointF(-10 if p.y() == 0 else -26, p.y())  # ends hidden under curved backs too
+
+    def obstacle(self):
+        """Scene rect (l, t, r, b) that wires have to go around: body and pins."""
+        points = [p for _, p in self.pin_layout()]
+        r = self.body_rect()
+        box = QPolygonF(points + [r.topLeft(), r.bottomRight()]).boundingRect()
+        box = self.mapRectToScene(self.get_rotation_transform().mapRect(box))
+        return (*xy(box.topLeft()), *xy(box.bottomRight()))
 
     def rotate_gate(self):
         self.prepareGeometryChange() # Notify before the bounding rect changes
@@ -726,20 +1054,16 @@ class GateItem(QGraphicsItem):
 
     def itemChange(self, change, value):
         """Handle item changes (like position changes)"""
-        if change == QGraphicsItem.ItemPositionChange and self.scene():
-            # Auto-align: a single dragged part snaps to the grid and guides (group drags keep their shape)
-            views = self.scene().views()
-            if views and hasattr(views[0], 'snap_position_to_grid') and len(self.scene().selectedItems()) <= 1:
-                value = views[0].snap_position_to_grid(value)
-        if change in (QGraphicsItem.ItemPositionChange, QGraphicsItem.ItemPositionHasChanged):
+        if change == QGraphicsItem.ItemPositionChange:
+            value = snap_dragged(self, value)
+        elif change == QGraphicsItem.ItemPositionHasChanged:
             self.update_connected_wires()
         return super().itemChange(change, value)
 
     def update_connected_wires(self):
         """Update all wires connected to this gate"""
         for point in self.input_points + self.output_points:
-            for wire in point.connected_wires:
-                wire.update_position()
+            point.update_connected_wires()
 
     def get_tikz_code(self, gate_id):
         """Generate TikZ code for this gate.
@@ -858,6 +1182,7 @@ class TerminalItem(GateItem):
         if ok:
             self.label = text
             self.update()
+            self.scene().views()[0].commit()
 
     def get_tikz_code(self, terminal_id):
         a, b = self.lead()
@@ -897,6 +1222,8 @@ class TextItem(QGraphicsTextItem):
     def focusOutEvent(self, event):
         self.setTextInteractionFlags(Qt.NoTextInteraction)
         super().focusOutEvent(event)
+        if self.scene():
+            self.scene().views()[0].commit()
 
     def get_tikz_code(self):
         text = self.toPlainText().replace("\n", r" \\ ")
@@ -904,12 +1231,13 @@ class TextItem(QGraphicsTextItem):
 
 
 class WireItem(QGraphicsItem):
-    """Enhanced wire item with better connection handling"""
+    """Right-angle wire between two points; finds its own route whenever an end moves"""
 
-    def __init__(self, start_point, end_point):
+    def __init__(self, start_point, end_point, points=None):
         super().__init__()
         self.start_connection = start_point
         self.end_connection = end_point
+        self.cached_points = points and [tuple(p) for p in points]
         self.setFlag(QGraphicsItem.ItemIsSelectable, True)
 
         # Wire appearance
@@ -917,120 +1245,72 @@ class WireItem(QGraphicsItem):
         self.selected_width = 3
 
         # Register with connection points
-        if start_point:
-            start_point.add_wire(self)
-        if end_point:
-            end_point.add_wire(self)
+        start_point.add_wire(self)
+        end_point.add_wire(self)
+
+    @property
+    def points(self):
+        """Corner points in scene coordinates, routed on first use after a change."""
+        if self.cached_points is None:
+            if not self.scene():
+                return [xy(self.start_connection.get_scene_pos()), xy(self.end_connection.get_scene_pos())]
+            self.cached_points = self.scene().views()[0].find_route(self.start_connection, self.end_connection, self)
+        return self.cached_points
+
+    def set_points(self, points):
+        self.prepareGeometryChange()
+        self.cached_points = points
+        self.update()
+
+    def update_position(self):
+        """Forget the route; it is found again when next needed"""
+        if self.cached_points is not None:
+            self.set_points(None)
 
     def boundingRect(self):
-        if not (self.start_connection and self.end_connection):
-            return QRectF()
-
-        start_pos = self.start_connection.get_scene_pos()
-        end_pos = self.end_connection.get_scene_pos()
-
-        local_start_pos = self.mapFromScene(start_pos)
-        local_end_pos = self.mapFromScene(end_pos)
-
-        # Add some padding for selection
         padding = 5
-        return QRectF(local_start_pos, local_end_pos).normalized().adjusted(-padding, -padding, padding, padding)
+        return polyline(self.points).boundingRect().adjusted(-padding, -padding, padding, padding)
 
     def paint(self, painter, option, widget):
-        if not (self.start_connection and self.end_connection):
-            return
-
-        # Get scene positions from connection points
-        start_pos_scene = self.start_connection.get_scene_pos()
-        end_pos_scene = self.end_connection.get_scene_pos()
-
-        # Map to local coordinates for drawing
-        start_pos_local = self.mapFromScene(start_pos_scene)
-        end_pos_local = self.mapFromScene(end_pos_scene)
-
         # Set pen based on selection state
         width = self.selected_width if self.isSelected() else self.wire_width
-        pen = QPen(QColor(255, 0, 0) if self.isSelected() else QColor(0, 0, 0), width)
-        painter.setPen(pen)
-
-        # Draw the wire with antialiasing
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.drawLine(start_pos_local, end_pos_local)
+        painter.setPen(QPen(QColor(255, 0, 0) if self.isSelected() else QColor(0, 0, 0), width))
+        painter.drawPolyline(polyline(self.points))
 
     def shape(self):
         """Define the shape for better mouse interaction"""
-        if not (self.start_connection and self.end_connection):
-            return QPainterPath()
-
-        start_pos_scene = self.start_connection.get_scene_pos()
-        end_pos_scene = self.end_connection.get_scene_pos()
-
-        start_pos_local = self.mapFromScene(start_pos_scene)
-        end_pos_local = self.mapFromScene(end_pos_scene)
-
         stroker = QPainterPathStroker()
         stroker.setWidth(max(10, self.wire_width + 5)) # Make selection area a bit wider than the wire
-        stroker.setCapStyle(Qt.RoundCap) # Makes ends easier to click
-
-        line_path = QPainterPath()
-        line_path.moveTo(start_pos_local)
-        line_path.lineTo(end_pos_local)
-
-        return stroker.createStroke(line_path)
-
-    def update_position(self):
-        """Update wire position when connected gates move"""
-        self.prepareGeometryChange() # Important for QGraphicsItem when geometry changes
-        self.update() # Request repaint of the item itself
+        path = QPainterPath()
+        path.addPolygon(polyline(self.points))
+        return stroker.createStroke(path)
 
     def get_tikz_code(self):
         """Generate TikZ code for this wire (exact canvas coordinates)"""
-        start = tikz_point(self.start_connection.get_scene_pos())
-        end = tikz_point(self.end_connection.get_scene_pos())
-        return f"    \\draw {start} -- {end};"
+        return "    \\draw " + " -- ".join(tikz_point(QPointF(*p)) for p in self.points) + ";"
 
 
 class PreviewWire(QGraphicsItem):
-    """Temporary wire shown while connecting"""
+    """Dashed wire shown while connecting, along the route the real one will take"""
 
-    def __init__(self, start_point, mouse_pos):
+    def __init__(self, start_pos):
         super().__init__()
-        self.start_point = start_point
-        self.end_pos = mouse_pos # This is in scene coordinates
+        self.end = None  # the pin or position the route was made for
+        self.points = [xy(start_pos)]
         self.setZValue(-1)  # Draw behind other items
 
+    def set_route(self, end, points):
+        self.prepareGeometryChange()
+        self.end = end
+        self.points = points
+        self.update()
+
     def boundingRect(self):
-        if not self.start_point:
-            return QRectF()
-
-        start_pos_scene = self.start_point.get_scene_pos()
-        local_start = self.mapFromScene(start_pos_scene)
-        local_end = self.mapFromScene(self.end_pos)
-
-        return QRectF(local_start, local_end).normalized().adjusted(-2, -2, 2, 2)
+        return polyline(self.points).boundingRect().adjusted(-2, -2, 2, 2)
 
     def paint(self, painter, option, widget):
-        if not self.start_point:
-            return
-
-        start_pos_scene = self.start_point.get_scene_pos()
-        end_pos_scene = self.end_pos # Already in scene coordinates
-
-        # Map to local for drawing
-        start_pos_local = self.mapFromScene(start_pos_scene)
-        end_pos_local = self.mapFromScene(end_pos_scene)
-
-        # Draw dashed preview line
-        pen = QPen(QColor(100, 100, 100), 2, Qt.DashLine)
-        painter.setPen(pen)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.drawLine(start_pos_local, end_pos_local)
-
-    def update_end_pos(self, scene_pos): # scene_pos is the new mouse position in scene coords
-        """Update the end position of the preview wire"""
-        self.prepareGeometryChange()
-        self.end_pos = scene_pos # Store new scene coordinate
-        self.update()
+        painter.setPen(QPen(QColor(100, 100, 100), 2, Qt.DashLine))
+        painter.drawPolyline(polyline(self.points))
 
 
 class CanvasWithRulers(QWidget):
@@ -1261,6 +1541,9 @@ class LaTeXCircuitDesigner(QMainWindow):
             file_menu.addAction(self.main_toolbar.export_tex_action)
 
             edit_menu = menubar.addMenu('Edit')
+            edit_menu.addAction(self.main_toolbar.undo_action)
+            edit_menu.addAction(self.main_toolbar.redo_action)
+            edit_menu.addSeparator()
             edit_menu.addAction(self.main_toolbar.delete_action)
             if hasattr(self.main_toolbar, 'rotate_action'): # Add rotate action to menu
                 edit_menu.addAction(self.main_toolbar.rotate_action)
@@ -1270,6 +1553,8 @@ class LaTeXCircuitDesigner(QMainWindow):
         """Setup signal connections"""
         self.tool_panel.tool_selected.connect(self.canvas.set_tool)
         self.canvas.tool_panel = self.tool_panel
+        self.canvas.message.connect(self.statusBar().showMessage)
+        self.canvas.set_tool("select")
         self.code_viewer.export_pdf_requested = self.export_pdf
         self.code_viewer.update_code_requested = lambda: self.code_viewer.set_code(self.canvas.get_all_tikz_code())
         # Connect the new rotate action if it exists on the toolbar
@@ -1277,28 +1562,15 @@ class LaTeXCircuitDesigner(QMainWindow):
             self.main_toolbar.rotate_action.triggered.connect(self.rotate_selected_gate)
 
     def rotate_selected_gate(self):
-        selected_items = self.canvas.scene.selectedItems()
-        if not selected_items:
-            QMessageBox.information(self, "Rotate Gate", "No gate selected.")
-            return
-
-        rotated_any = False
-        for item in selected_items:
-            if isinstance(item, GateItem):
-                item.rotate_gate()
-                rotated_any = True
-
-        if rotated_any:
-            self.update_code() # Update TikZ code if a gate was rotated
-            self.canvas.scene.update() # Ensure scene redraws
-        else:
-            QMessageBox.information(self, "Rotate Gate", "Selected item is not a rotatable gate.")
+        self.canvas.rotate_selected()
 
     def new_circuit(self):
-        """Create a new circuit"""
+        """Create a new circuit (can be undone)"""
         self.canvas.cancel_connection()
         self.canvas.clear_guides()
-        self.canvas.scene.clear()
+        self.canvas.commit()
+        self.canvas.load_state({"parts": [], "dots": [], "texts": [], "wires": []})
+        self.canvas.commit()
         self.update_code()
 
     def open_circuit(self):
@@ -1353,44 +1625,7 @@ class LaTeXCircuitDesigner(QMainWindow):
         focus = self.canvas.scene.focusItem()
         if isinstance(focus, TextItem) and focus.is_editing():
             return  # the key belongs to the text being edited
-        selected_items = self.canvas.scene.selectedItems()
-        for item in selected_items:
-            # If item is a GateItem, also remove its connection points
-            if isinstance(item, GateItem):
-                for cp in item.input_points + item.output_points:
-                    # Remove wires connected to this connection point
-                    for wire in list(cp.connected_wires): # Iterate over a copy
-                        if wire.scene():
-                            wire.scene().removeItem(wire)
-                        # Clean up references in other connection point/junction
-                        if wire.start_connection == cp and wire.end_connection:
-                            wire.end_connection.remove_wire(wire)
-                        elif wire.end_connection == cp and wire.start_connection:
-                            wire.start_connection.remove_wire(wire)
-                    if cp.scene():
-                        cp.scene().removeItem(cp)
-                item.input_points.clear()
-                item.output_points.clear()
-
-            elif isinstance(item, WireItem):
-                if item.start_connection:
-                    item.start_connection.remove_wire(item)
-                if item.end_connection:
-                    item.end_connection.remove_wire(item)
-
-            # For JunctionPoint, remove connected wires
-            elif isinstance(item, JunctionPoint):
-                for wire in list(item.connected_wires): # Iterate over a copy
-                    if wire.scene():
-                        wire.scene().removeItem(wire)
-                     # Clean up references in other connection point/junction
-                    if wire.start_connection == item and wire.end_connection:
-                        wire.end_connection.remove_wire(wire)
-                    elif wire.end_connection == item and wire.start_connection:
-                        wire.start_connection.remove_wire(wire)
-
-            if item.scene(): # Ensure item is still in scene before removing
-                 self.canvas.scene.removeItem(item)
+        self.canvas.delete_selected()
         self.update_code()
 
     def update_code(self):

@@ -1,130 +1,228 @@
-"""Headless self-check for wiring, rotation, rulers, zoom and TikZ export: python tests/selfcheck.py"""
+"""Headless self-check, driven by real mouse and key events: python tests/selfcheck.py"""
 import os
 import sys
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from PyQt5.QtWidgets import QApplication
-from PyQt5.QtCore import Qt, QPointF
+from PyQt5.QtCore import Qt, QEvent, QPointF
+from PyQt5.QtGui import QMouseEvent
+from PyQt5.QtTest import QTest
 import logic.gates as g
+from logic.router import route, segment_hits
 
 app = QApplication(sys.argv)
 win = g.LaTeXCircuitDesigner()
-win.resize(1200, 800)
+win.resize(1400, 900)
 win.show()
 app.processEvents()
 c = win.canvas
-mods = [Qt.NoModifier]
-g.QApplication.keyboardModifiers = staticmethod(lambda: mods[0])
+vp = c.viewport()
 
 
-def click(scene_pt):
-    c.handle_wire_click(c.mapFromScene(scene_pt))
+def view(p):
+    return c.mapFromScene(p if isinstance(p, QPointF) else QPointF(*p))
 
 
-def near(a, b, tol=0.6):
-    return abs(a.x() - b.x()) < tol and abs(a.y() - b.y()) < tol
+def send(kind, p, button=Qt.LeftButton, buttons=Qt.LeftButton):
+    app.sendEvent(vp, QMouseEvent(kind, QPointF(view(p)), vp.mapToGlobal(view(p)), button, buttons, Qt.NoModifier))
 
 
-def wires():
-    return [i for i in c.scene.items() if isinstance(i, g.WireItem)]
+def move(p, buttons=Qt.NoButton):
+    send(QEvent.MouseMove, p, Qt.NoButton, buttons)
 
 
-inp = g.make_component("INPUT", -300, 0, label="A")
-and1 = g.make_component("AND", 0, 0, 3)
-not1 = g.make_component("NOT", 150, 100)
-dff = g.make_component("D FF", 300, 0)
-for it in (inp, and1, not1, dff):
-    c.scene.addItem(it)
-c.set_tool("wire")
+def click(p):
+    move(p)
+    send(QEvent.MouseButtonPress, p)
+    send(QEvent.MouseButtonRelease, p, buttons=Qt.NoButton)
 
-# INPUT -> AND input 1, straight
-click(inp.output_points[0].get_scene_pos())
-click(and1.input_points[0].get_scene_pos())
-assert len(wires()) == 1, wires()
 
-# AND output -> Shift+Ctrl vertical bend (output x=80 is off-grid: must not drift) -> NOT input
-out = and1.output_points[0].get_scene_pos()
-click(out)
-mods[0] = Qt.ShiftModifier | Qt.ControlModifier
-click(QPointF(out.x() + 3, out.y() + 101))
-j = c.start_connection_point
-assert isinstance(j, g.JunctionPoint)
-assert j.get_scene_pos().x() == out.x(), ("drift", j.get_scene_pos(), out)
-assert j.get_scene_pos().y() == 100, j.get_scene_pos()
-mods[0] = Qt.NoModifier
-click(not1.input_points[0].get_scene_pos())
-assert not c.connecting and len(wires()) == 3
+def double_click(p):
+    click(p)
+    send(QEvent.MouseButtonDblClick, p)
+    send(QEvent.MouseButtonRelease, p, buttons=Qt.NoButton)
 
-# Rotation keeps wires attached to the (moved) pins
-pin = and1.output_points[0]
-and1.rotate_gate()
-assert and1.output_points[0] is pin and pin.connected_wires
-assert pin.parentItem() is and1
-w = pin.connected_wires[0]
-assert near(w.start_connection.get_scene_pos(), pin.get_scene_pos())
-and1.rotate_gate(); and1.rotate_gate(); and1.rotate_gate()
-assert near(pin.get_scene_pos(), out), (pin.get_scene_pos(), out)
 
-# Moving a gate: wire endpoint follows, bounding rect updated
-and1.setPos(25, 25)
-app.processEvents()
-assert near(w.mapToScene(w.boundingRect().center()), (j.get_scene_pos() + pin.get_scene_pos()) / 2)
-and1.setPos(0, 0)
+def drag(a, b):
+    a, b = (p if isinstance(p, QPointF) else QPointF(*p) for p in (a, b))
+    move(a)
+    send(QEvent.MouseButtonPress, a)
+    for t in (0.3, 0.6, 1):
+        move(a + (b - a) * t, Qt.LeftButton)
+    send(QEvent.MouseButtonRelease, b, buttons=Qt.NoButton)
 
-# Multi-wiring: branch from the middle of an existing wire -> T junction, then to D FF's D input
-seg = [x for x in wires() if j in (x.start_connection, x.end_connection) and x.end_connection is not j][0]
-a, b = seg.start_connection.get_scene_pos(), seg.end_connection.get_scene_pos()
-click((a + b) / 2)
-t = c.start_connection_point
-assert isinstance(t, g.JunctionPoint) and len(t.connected_wires) == 2
-click(dff.input_points[0].get_scene_pos())
-assert len(t.connected_wires) == 3 and not c.connecting
 
-# Multi-wiring from a junction that already has wires (wires on top must not hide it)
-before = len(j.connected_wires)
-click(j.get_scene_pos())
-assert c.start_connection_point is j
-click(dff.input_points[1].get_scene_pos())
-assert len(j.connected_wires) == before + 1
+def key(k, modifier=Qt.NoModifier):
+    QTest.keyClick(c, k, modifier)
 
-# Shorting two outputs through a junction is refused; a used input refuses a second wire
-n_before = len(wires())
-click(not1.output_points[0].get_scene_pos())
-click(t.get_scene_pos())
-assert len(wires()) == n_before, "output-output short allowed"
-click(inp.output_points[0].get_scene_pos())
-click(and1.input_points[0].get_scene_pos())
-assert len(wires()) == n_before, "second wire into input allowed"
-c.cancel_connection()
 
-# Rulers / guides
-hr, vr = c.ruler_manager.get_rulers()
-hr.set_offset(-200); hr.set_scale(2)
+def place(kind, x, y):
+    c.set_tool(kind)
+    click((x, y))
+    c.set_tool("select")
+    return [i for i in c.scene.items() if isinstance(i, g.GateItem) and g.xy(i.pos()) == (x, y)][0]
+
+
+def all_of(kind):
+    return [i for i in c.scene.items() if isinstance(i, kind)]
+
+
+def part(kind):
+    return [i for i in all_of(g.GateItem) if i.gate_type == kind][0]
+
+
+def check_wires():
+    """Every wire is right-angled, ends on its pins and avoids every part."""
+    for w in all_of(g.WireItem):
+        assert w.points[0] == g.xy(w.start_connection.get_scene_pos()), w.points
+        assert w.points[-1] == g.xy(w.end_connection.get_scene_pos()), w.points
+        for p, q in zip(w.points, w.points[1:]):
+            assert p[0] == q[0] or p[1] == q[1], ("diagonal", w.points)
+            assert not any(segment_hits(p, q, r) for r in c.part_rects()), ("through a part", w.points)
+
+
+# Every pin of every part is on the grid, in every rotation
+for kind in g.COMPONENT_TYPES:
+    for inputs in (2, 3, 4, 5):
+        item = g.make_component(kind, 0, 0, inputs)
+        for _ in range(4):
+            for pin in item.input_points + item.output_points:
+                x, y = g.xy(pin.get_scene_pos())
+                assert x % g.GRID == 0 and y % g.GRID == 0, (kind, inputs, x, y)
+            item.rotate_gate()
+
+# Router: straight when possible, one centred jog otherwise, around parts, works off-grid
+right, left = (1, 0), (-1, 0)
+assert route((0, 0), (200, 0), right, left, [], [], [], 25) == [(0, 0), (200, 0)]
+assert route((0, 0), (200, 50), right, left, [], [], [], 25) == [(0, 0), (100, 0), (100, 50), (200, 50)]
+assert len(route((0, 0), (200, 0), right, left, [(75, -30, 125, 30)], [], [], 25)) > 2
+assert route((3, 7), (103, 7), right, left, [], [], [], 25) == [(3, 7), (103, 7)]
+
+# Wire by dragging from pin to pin with the Select tool
+a, b = place("INPUT", -300, -25), place("INPUT", -300, 100)
+and1 = place("AND", -100, 0)
+assert (a.label, b.label) == ("A", "B")
+drag(a.output_points[0].get_scene_pos(), and1.input_points[0].get_scene_pos())
+assert len(all_of(g.WireItem)) == 1 and not c.connecting
+assert all_of(g.WireItem)[0].points == [(-300, -25), (-150, -25)]  # aligned pins: a straight wire
+
+# ... or click, click; a near miss still catches the pin
+click(b.output_points[0].get_scene_pos() + QPointF(4, 3))
+assert c.connecting and c.preview_wire
+move(and1.input_points[1].get_scene_pos() + QPointF(-7, 5))
+assert c.preview_wire.end is and1.input_points[1]
+click(and1.input_points[1].get_scene_pos() + QPointF(-7, 5))
+assert len(all_of(g.WireItem)) == 2 and not c.connecting
+check_wires()
+
+# A refused target keeps the wire going, Esc drops it with its corners
+out = and1.output_points[0]
+before = c.get_state()
+click(out.get_scene_pos())
+click((0, 100))
+assert len(all_of(g.JunctionPoint)) == 1
+click(b.output_points[0].get_scene_pos())
+assert c.connecting and "two outputs" in win.statusBar().currentMessage()
+key(Qt.Key_Escape)
+assert not c.connecting and c.get_state() == before
+
+# Fan-out: the second wire shares the trunk and gets exactly one dot
+and1 = part("AND")
+n1, n2 = place("NOT", 150, 0), place("NOT", 150, 100)
+drag(and1.output_points[0].get_scene_pos(), n1.input_points[0].get_scene_pos())
+assert c.net_dots() == []
+drag(and1.output_points[0].get_scene_pos(), n2.input_points[0].get_scene_pos())
+assert len(c.net_dots()) == 1, c.net_dots()
+check_wires()
+
+# Dragging and rotating parts keeps wires attached, right-angled and clear of parts
+drag(and1.pos(), and1.pos() + QPointF(30, 70))
+assert g.xy(and1.pos()) == (-75, 75), and1.pos()
+check_wires()
+and1.setSelected(True)
+for _ in range(4):
+    key(Qt.Key_R)
+    check_wires()
+# A part dropped onto a wire makes the wire go around it
+c.set_tool("select")
+wire = [w for w in all_of(g.WireItem) if w.end_connection is n1.input_points[0]][0]
+long_wire = place("INPUT", -300, 250), place("OUTPUT", 300, 250)
+drag(long_wire[0].output_points[0].get_scene_pos(), long_wire[1].input_points[0].get_scene_pos())
+place("OR", 0, 250)
+check_wires()
+
+# Branch: double-click a wire, then a pin; end a wire on a wire
+c.load_state({"parts": [], "dots": [], "texts": [], "wires": []})
+src, n1 = place("INPUT", -200, 0), place("NOT", 200, 0)
+or1 = place("OR", 200, 150)
+drag(src.output_points[0].get_scene_pos(), n1.input_points[0].get_scene_pos())
+double_click((0, 0))
+assert c.connecting, "double-click on a wire should branch"
+click(or1.input_points[0].get_scene_pos())
+assert not c.connecting and c.net_dots() == [(0, 0)], c.net_dots()
+drag(or1.input_points[1].get_scene_pos(), (-100, 0))  # input pin onto the wire
+assert all(p.connected_wires for p in or1.input_points)
+check_wires()
+
+# A branch dot: click starts a wire, drag moves it
+dot = [j for j in all_of(g.JunctionPoint) if g.xy(j.pos()) == (0, 0)][0]
+click(dot.pos())
+assert c.connecting
+key(Qt.Key_Escape)
+drag(QPointF(0, 0), QPointF(0, -50))
+assert g.xy(dot.pos()) == (0, -50) and not c.connecting
+check_wires()
+
+# Deleting a branch leaves no loose ends; undo and redo restore exactly
+c.scene.clearSelection()
+before = c.get_state()
+branch = [w for w in all_of(g.WireItem) if w.end_connection is or1.input_points[0]][0]
+branch.setSelected(True)
+win.main_toolbar.delete_action.trigger()
+after = c.get_state()
+assert len(after["wires"]) < len(before["wires"])
+assert all(len(j.connected_wires) >= 2 for j in all_of(g.JunctionPoint))
+win.main_toolbar.undo_action.trigger()
+assert c.get_state() == before
+win.main_toolbar.redo_action.trigger()
+assert c.get_state() == after
+
+# Double-click in empty space ends a wire there
+win.new_circuit()
+src = place("INPUT", 0, 0)
+click(src.output_points[0].get_scene_pos())
+double_click((100, 50))
+assert not c.connecting and len(all_of(g.WireItem)) == 1
+
+# Keys: parts, Shift variants, Esc, typing into a label
+c.set_tool("text")
+click((-200, -200))
+label = all_of(g.TextItem)[0]
+QTest.keyClicks(c, "Rag")
+QTest.keyClick(c, Qt.Key_Backspace)
+assert label.toPlainText() == "Ra" and label.scene(), label.toPlainText()
+key(Qt.Key_Escape)
+assert not label.is_editing()
+assert c.history[c.history_index]["texts"][0][0] == "Ra"
+
+# Zoom (clamped), rulers and guides
+c.zoom(2)
+c.zoom(10)
+assert abs(c.transform().m11() - 2) < 1e-9
+c.reset_zoom()
+hr, _ = c.ruler_manager.get_rulers()
+hr.set_offset(-200)
 assert hr.world_to_widget(hr.widget_to_world(37)) == 37 and hr.world_to_widget(-200) == 0
 guide = c.ruler_manager.guide_manager.add_vertical_guide(100)
 guide.setPos(30, 50)
 assert guide.get_position() == 130 and guide.pos().y() == 0
-c.ruler_manager.update_rulers()
-assert guide.get_position() == 130
-c.scene.removeItem(guide)
-assert near(c.snap_position_to_grid(QPointF(128, 0)), QPointF(125, 0))
+assert c.snap_position_to_grid(QPointF(128, 0)) == QPointF(130, 0)
 
-# Zoom
-c.zoom(2)
-assert abs(c.transform().m11() - 2) < 1e-9
-c.zoom(10)  # clamped
-assert abs(c.transform().m11() - 2) < 1e-9
-c.reset_zoom()
-
-# Text
-txt = g.TextItem("$F = AB$", QPointF(0, -100))
-c.scene.addItem(txt)
-
-not1.rotate_gate(); dff.rotate_gate(); inp.rotate_gate(); inp.rotate_gate(); inp.rotate_gate()
+# Export
 code = c.get_all_tikz_code()
-assert "logic gate inputs=nnn" in code and "\\fill" in code and "$F = AB$" in code
-doc = c.generate_complete_document()
-assert "\\begin{tikzpicture}" in doc.dumps()
+assert "\\begin{tikzpicture}" in c.generate_complete_document().dumps() and "{Ra}" in code
 win.new_circuit()
-assert not c.scene.items()
+assert not any(c.get_state().values())
+win.main_toolbar.undo_action.trigger()
+assert any(c.get_state().values()), "New must be undoable"
 print("selfcheck ok")

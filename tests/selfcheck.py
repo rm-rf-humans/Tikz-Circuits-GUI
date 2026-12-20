@@ -301,6 +301,33 @@ win.main_toolbar.undo_action.trigger()
 win.main_toolbar.undo_action.trigger()
 assert c.gate_style == "US" and c.get_all_tikz_code() == us_code
 
+# Circuit parts: wired in any direction, several wires to a pin, restyled, exported as drawn
+win.new_circuit()
+win.tool_panel.value_edit.setText(r"$10\,k\Omega$")
+parts = [place(kind, -300 + 150 * n, 0) for n, kind in enumerate(g.CIRCUIT_TYPES)]
+win.tool_panel.value_edit.clear()
+below = place("Resistor", -300, 150)
+for end in ("input_points", "output_points"):  # left to left, right to right
+    drag(getattr(parts[0], end)[0].get_scene_pos(), getattr(below, end)[0].get_scene_pos())
+drag(parts[0].output_points[0].get_scene_pos(), parts[1].input_points[0].get_scene_pos())
+assert len(all_of(g.WireItem)) == 3 and len(c.net_dots()) == 1, c.net_dots()
+check_wires()
+assert parts[0].math() and not below.label and place("INPUT", 0, 150).label == "A"
+for item in parts:
+    c.scene.clearSelection()
+    item.setSelected(True)
+    key(Qt.Key_R)
+check_wires()
+code = c.get_all_tikz_code()
+assert code.count("k\\Omega") == 5 and ".. controls" in code
+c.set_gate_style("IEC")
+assert c.get_all_tikz_code() != code
+check_wires()
+saved = c.get_state()
+c.load_state(saved)
+assert c.get_state() == saved
+c.set_gate_style("US")
+
 # Zoom (clamped), rulers and guides
 c.zoom(2)
 c.zoom(10)

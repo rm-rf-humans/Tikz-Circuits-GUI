@@ -29,7 +29,7 @@ PT_PER_CM = 28.4528
 GATE_TYPES = ["AND", "OR", "NOT", "NAND", "NOR", "XOR", "XNOR", "BUF"]
 TERMINAL_TYPES = ["INPUT", "OUTPUT"]
 # Style -> name in the panel. All gates of a circuit share one style; pins are the same in each.
-GATE_STYLES = {"US": "US (ANSI)", "IEC": "IEC (EU)", "CDH": "CDH"}
+GATE_STYLES = {"US": "US", "IEC": "IEC (EU)", "CDH": "CDH"}
 IEC_SYMBOLS = {"AND": "&", "NAND": "&", "OR": "\u22651", "NOR": "\u22651", "XOR": "=1", "XNOR": "=1", "NOT": "1", "BUF": "1"}
 TIKZ_LIBRARIES = "positioning, shapes.gates.logic.US, shapes.gates.logic.IEC, calc"
 # Block name -> (left/input pin labels, right/output pin labels). "CLK" is drawn as a clock triangle.
@@ -44,7 +44,8 @@ BLOCK_SPECS = {
     "Half Adder": (["A", "B"], ["S", "C"]),
     "Full Adder": (["A", "B", "Cin"], ["S", "Cout"]),
 }
-COMPONENT_TYPES = GATE_TYPES + TERMINAL_TYPES + list(BLOCK_SPECS)
+CIRCUIT_TYPES = ["Resistor", "Capacitor", "Inductor", "VoltageSource", "CurrentSource"]
+COMPONENT_TYPES = GATE_TYPES + TERMINAL_TYPES + list(BLOCK_SPECS) + CIRCUIT_TYPES
 
 GRID = 25  # pins sit on multiples of this around a part's origin, so snapped parts always line up
 
@@ -115,6 +116,8 @@ def make_component(component_type, x, y, inputs=2, label=""):
     """Create the canvas item for a tool-panel component name."""
     if component_type in TERMINAL_TYPES:
         return TerminalItem(component_type, x, y, label)
+    if component_type in CIRCUIT_TYPES:
+        return CircuitPartItem(component_type, x, y, label)
     if component_type in BLOCK_SPECS:
         return BlockItem(component_type, x, y)
     return GateItem(component_type, x, y, 1 if component_type in ("NOT", "BUF") else inputs)
@@ -266,7 +269,7 @@ class CircuitCanvas(QGraphicsView):
 
     def begin_wire(self, point=None, wire=None, scene_pos=None):
         """Start a wire at a pin/junction, or branch off the middle of `wire`."""
-        if isinstance(point, ConnectionPoint) and point.point_type == 'input' and point.connected_wires:
+        if isinstance(point, ConnectionPoint) and point.role == 'input' and point.connected_wires:
             self.message.emit("This input already has a wire. Delete that wire first, or branch from it.")
             return
         self.commit()  # what Esc goes back to
@@ -546,7 +549,7 @@ class CircuitCanvas(QGraphicsView):
 
     def next_terminal_label(self, terminal_type):
         """First unused label: A, B, C... for inputs, F, F1, F2... for outputs."""
-        used = {i.label for i in self.scene.items() if isinstance(i, TerminalItem)}
+        used = {i.label for i in self.scene.items() if isinstance(i, GateItem) and i.gate_type in TERMINAL_TYPES}
         names = [chr(c) for c in range(ord("A"), ord("Z") + 1) if chr(c) != "F"] if terminal_type == "INPUT" else ["F"]
         prefix = "X" if terminal_type == "INPUT" else "F"
         n = 1
@@ -773,19 +776,19 @@ class CircuitCanvas(QGraphicsView):
     def would_short(self, point1, point2):
         """Would joining these two nets tie two output pins together?"""
         pins = self.net(point1) | self.net(point2)
-        return sum(isinstance(p, ConnectionPoint) and p.point_type == 'output' for p in pins) > 1
+        return sum(isinstance(p, ConnectionPoint) and p.role == 'output' for p in pins) > 1
 
     def connection_error(self, point1, point2):
         """Why these two points can't be wired together, or "" if they can."""
         # An input pin takes exactly one wire, whether it comes from a pin or a junction
         for p in (point1, point2):
-            if isinstance(p, ConnectionPoint) and p.point_type == 'input' and p.connected_wires:
+            if isinstance(p, ConnectionPoint) and p.role == 'input' and p.connected_wires:
                 return "that input already has a wire"
         if point2 in self.net(point1):
             return "those are already connected"
         if isinstance(point1, ConnectionPoint) and isinstance(point2, ConnectionPoint):
-            if point1.point_type == point2.point_type:
-                return f"both pins are {point1.point_type}s"
+            if point1.role and point1.role == point2.role:
+                return f"both pins are {point1.role}s"
         if self.would_short(point1, point2):
             return "that would join two outputs together"
         return ""
@@ -945,7 +948,8 @@ class ConnectionPoint(WirePoint):
     def __init__(self, parent_gate, point_type, index, x, y):
         super().__init__(3)
         self.parent_gate = parent_gate
-        self.point_type = point_type  # 'input' or 'output'
+        self.point_type = point_type  # 'input' (left side) or 'output' (right side)
+        self.role = point_type if parent_gate.digital else ""  # circuit parts have no direction: wire them freely
         self.index = index
         self.setPos(x, y)
         self.setParentItem(parent_gate)
@@ -963,6 +967,7 @@ class GateItem(QGraphicsItem):
 
     PIN_X = 2 * GRID  # distance of the pins from the centre
     style = "US"
+    digital = True  # pins are inputs and outputs, with rules about what may be joined
 
     def __init__(self, gate_type, x, y, inputs=2):
         super().__init__()
@@ -1359,6 +1364,91 @@ class TerminalItem(GateItem):
                 f"{tikz_point(self.local_to_scene(at))} {{{self.label}}};")
 
 
+class CircuitPartItem(TerminalItem):
+    """Two-pin circuit part with an optional value above it. Double-click to change the value."""
+
+    digital = False
+    set_style = GateItem.set_style
+
+    def pin_layout(self):
+        return [('input', QPointF(-self.PIN_X, 0)), ('output', QPointF(self.PIN_X, 0))]
+
+    def symbol(self):
+        """Everything but the label; canvas and export both draw this."""
+        path = QPainterPath()
+        iec = self.style == "IEC"
+        edge = {"Resistor": 25, "Capacitor": 4, "Inductor": 24}.get(self.gate_type, 20)
+        through = iec and self.gate_type == "VoltageSource"  # the IEC symbol is a circle on the wire
+        for x in (-edge, edge):
+            path.moveTo(math.copysign(self.PIN_X, x), 0)
+            path.lineTo(0 if through else x, 0)
+        if self.gate_type == "Resistor" and iec:
+            path.addRect(-25, -9, 50, 18)
+        elif self.gate_type == "Resistor":
+            path.moveTo(-25, 0)
+            for n in range(6):
+                path.lineTo(-25 + 25 / 6 * (2 * n + 1), 9 if n % 2 else -9)
+            path.lineTo(25, 0)
+        elif self.gate_type == "Capacitor":
+            for x in (-edge, edge):
+                path.moveTo(x, -15)
+                path.lineTo(x, 15)
+        elif self.gate_type == "Inductor":
+            path.moveTo(-24, 0)
+            for n in range(4):
+                path.arcTo(QRectF(-24 + 12 * n, -6, 12, 12), 180, -180)
+        else:
+            path.addEllipse(QPointF(0, 0), edge, edge)
+            if self.gate_type == "VoltageSource" and not iec:
+                lines = [(-14, 0, -6, 0), (6, 0, 14, 0), (10, -4, 10, 4)]  # minus, plus
+            elif self.gate_type == "CurrentSource":
+                lines = [(0, -20, 0, 20)] if iec else [(-12, 0, 12, 0), (6, -5, 12, 0), (6, 5, 12, 0)]
+            else:
+                lines = []
+            for x1, y1, x2, y2 in lines:
+                path.moveTo(x1, y1)
+                path.lineTo(x2, y2)
+        return path
+
+    def body_rect(self):
+        return self.symbol().boundingRect()
+
+    def label_rect(self):
+        return QRectF(-self.width / 2, self.body_rect().top() - self.height - 2, self.width, self.height)
+
+    def boundingRect(self):
+        return super().boundingRect() | self.get_rotation_transform().mapRect(self.label_rect())
+
+    def draw_shape(self, painter):
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(self.symbol())
+        room = self.label_rect()
+        math_label = self.math()
+        if math_label:
+            size = math_label.viewBoxF().size()
+            math_label.render(painter, QRectF(room.center() - QPointF(size.width(), size.height()) / 2, size))
+        else:
+            painter.setFont(QFont(*self.FONT))
+            painter.drawText(room, Qt.AlignCenter, self.label)
+
+    def get_tikz_code(self, part_id):
+        path, strokes = self.symbol(), []
+        points = [tikz_point(self.local_to_scene(QPointF(path.elementAt(n)))) for n in range(path.elementCount())]
+        for n, point in enumerate(points):
+            kind = path.elementAt(n).type
+            if kind == QPainterPath.MoveToElement:
+                strokes.append(point)
+            elif kind == QPainterPath.LineToElement:
+                strokes[-1] += f" -- {point}"
+            elif kind == QPainterPath.CurveToElement:
+                strokes[-1] += f" .. controls {point} and {points[n + 1]} .. {points[n + 2]}"
+        lines = [f"    % {part_id}"] + [f"    \\draw {stroke};" for stroke in strokes]
+        if self.label:
+            lines.append(f"    \\node[anchor=south, rotate={tikz_angle(self.angle)}] at "
+                         f"{tikz_point(self.local_to_scene(QPointF(0, self.body_rect().top())))} {{{self.label}}};")
+        return "\n".join(lines)
+
+
 class TextItem(QGraphicsTextItem):
     """Free text label, $math$ included. Double-click to edit the source; exported as a TikZ node."""
 
@@ -1592,11 +1682,9 @@ class ToolPanel(QWidget):
         circuits_page = QWidget()
         circuits_layout = QVBoxLayout(circuits_page)
 
-        circuit_components = ["Resistor", "Capacitor", "Inductor", "VoltageSource", "CurrentSource"]
-        for component in circuit_components:
+        for component in CIRCUIT_TYPES:
             btn = QPushButton(component)
-            btn.setEnabled(False)  # nothing can draw these yet
-            btn.setToolTip("Not available yet")
+            btn.setToolTip(component + ". Type its value below first, or double-click the part later")
             btn.clicked.connect(lambda checked, c=component: self.tool_selected.emit(c))
             circuits_layout.addWidget(btn)
 
@@ -1613,7 +1701,7 @@ class ToolPanel(QWidget):
         self.style_combo = QComboBox()
         for style, title in GATE_STYLES.items():
             self.style_combo.addItem(title, style)
-        self.style_combo.setToolTip("Gate symbols for the whole circuit. CDH is the US set with a pointed AND/NAND.")
+        self.style_combo.setToolTip("Symbols for the whole circuit. CDH is the US set with a pointed AND/NAND.")
         props_layout.addRow("Style:", self.style_combo)
 
         self.value_edit = QLineEdit()

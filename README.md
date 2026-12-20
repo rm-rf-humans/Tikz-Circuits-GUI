@@ -1,5 +1,5 @@
-# Tikz Circuits GUI (Alpha)
-I luved doing my digital logic assignments in LaTeX; however, it took me so much time doing that manually, and available tools did not rlly help me. For that reason, I've decided to build my own tool out of the blue! **Still lots of improvements needed.**
+# Tikz Circuits GUI (Beta)
+I luved doing my digital logic assignments in LaTeX; however, it took me so much time doing that manually, and available tools did not rlly help me. For that reason, I've decided to build my own tool out of the blue! **This is a beta: please [report what breaks](https://github.com/rm-rf-humans/Tikz-Circuits-GUI/issues).**
 
 https://github.com/user-attachments/assets/dbaecbd9-bba6-479d-9b57-e355bcf90986
 
@@ -19,6 +19,10 @@ pip install -r requirements.txt
 ```bash
 python main.py
 ```
+Drawing and exporting TikZ need nothing else. **Export PDF** also needs LaTeX: TeX Live or MiKTeX with the `standalone` package, or [Tectonic](https://tectonic-typesetting.github.io).
+
+## Saving
+**Save** writes a `.circuit` file that **Open** reads back. Guide lines are not saved. You are asked about unsaved changes before closing, New or Open.
 
 ## Wiring
 No need to pick a tool first:
@@ -32,8 +36,11 @@ Parts and labels can be dragged with any tool active; there is no need to switch
 ## Math in labels
 Put LaTeX math between `$` signs in a text label (or in an input/output name) and it is drawn on the canvas, e.g. `$F = \overline{A \cdot B} \oplus C_{in}$`. Double-click to edit the source. The export contains exactly what you typed.
 
-## Gate styles
-**Properties > Style** switches every gate in the circuit, wired or not: US (ANSI), IEC (European rectangles with `&`, `≥1`, `=1`) or CDH (US with a pointed AND/NAND). The export uses the matching TikZ shapes.
+## Styles
+**Properties > Style** switches the whole circuit: US, IEC (European rectangles with `&`, `≥1`, `=1`, box resistors, plain circles for sources) or CDH (US with a pointed AND/NAND). The export uses the matching TikZ shapes.
+
+## Circuit parts
+Resistor, capacitor, inductor, voltage and current source are under **Circuit Parts**. Type the value (math works) into **Properties > Value** before placing one, or double-click it later. Their pins can be wired in any direction.
 
 ## Shortcuts
 Single keys work while the canvas has focus (click it once).
@@ -53,6 +60,8 @@ Single keys work while the canvas has focus (click it once).
 | Rotate selected      | `R` or `Ctrl + R`    |
 | Move selected by one grid cell | Arrow keys |
 | Delete selected      | `Delete` or `Backspace` |
+| New / Open           | `Ctrl + N` / `Ctrl + O` |
+| Save / Save As       | `Ctrl + S` / `Ctrl + Shift + S` |
 | Undo / Redo          | `Ctrl + Z` / `Ctrl + Shift + Z` |
 | Duplicate selected   | `Ctrl + D`           |
 | Select all           | `Ctrl + A`           |
@@ -62,7 +71,7 @@ Single keys work while the canvas has focus (click it once).
 | Dark / light mode    | `Ctrl + Shift + D`   |
 | Toggle rulers        | `Shift + R`          |
 | Add guide line       | Click a ruler (drag to move, right-click to remove) |
-| Rename input/output, edit text | Double-click it |
+| Rename input/output, change a value, edit text | Double-click it |
 
 On a Mac, `Ctrl` is `Cmd`.
 
@@ -72,10 +81,14 @@ On a Mac, `Ctrl` is `Cmd`.
 - [x] ~~Auto-detection of wires' crossings~~ (ending a wire on a wire joins it with a dot; plain crossings stay unconnected)
 - [x] ~~Rotation of gates still buggy (inputs and outputs of the gates do NOT rotate)~~
 - [x] ~~More digital components~~ (BUF, multi-input gates, inputs/outputs, D/T/JK/SR flip-flops, MUX 2:1 & 4:1, decoder 2:4, half & full adder)
-- [ ] More styles and formats
+- [x] ~~More styles and formats~~ (US, IEC, CDH)
 - [x] ~~Zooming in and out~~
 - [x] ~~Auto alignment of gates~~ (dragged parts snap to the grid and guides)
 - [x] ~~Completing the "Rulers" functionality~~
 - [x] ~~The ability to add text~~
 - [x] ~~Multi-wiring from the same Node/Wire~~
-- [ ] Save / Open circuits
+- [x] ~~Save / Open circuits~~
+- [x] ~~Circuit parts~~ (resistor, capacitor, inductor, voltage and current source)
+
+## Testing
+`python tests/selfcheck.py` drives the app without a window and checks wiring, editing, saving and export.

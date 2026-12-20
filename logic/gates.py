@@ -21,6 +21,7 @@ from toolbar.app_toolbar import HorizontalActionsToolbar
 from logic import circuit_file
 from logic.router import route, segment_hits
 from logic.latex_label import render
+from logic.pdf_export import compile_pdf
 
 PX_PER_CM = 50  # scene pixels per TikZ centimetre
 PT_PER_CM = 28.4528
@@ -1881,21 +1882,24 @@ class LaTeXCircuitDesigner(QMainWindow):
         if filename:
             try:
                 code = self.canvas.get_all_tikz_code()
-                with open(filename, 'w') as f:
+                with open(filename, 'w', encoding='utf-8') as f:
                     f.write(code)
                 QMessageBox.information(self, "Success", f"TikZ code exported to {filename}")
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Failed to export: {str(e)}")
 
     def export_pdf(self):
-        """Export circuit as PDF using PyLaTeX"""
+        """Export circuit as PDF"""
         filename, _ = QFileDialog.getSaveFileName(
             self, "Export PDF", "", "PDF Files (*.pdf);;All Files (*)"
         )
         if filename:
             try:
-                doc = self.canvas.generate_complete_document()
-                doc.generate_pdf(filename.replace('.pdf', ''), clean_tex=False)
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                try:
+                    compile_pdf(self.canvas.generate_complete_document().dumps(), filename)
+                finally:
+                    QApplication.restoreOverrideCursor()
                 QMessageBox.information(self, "Success", f"PDF exported to {filename}")
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Failed to export PDF: {str(e)}")
@@ -1908,7 +1912,7 @@ class LaTeXCircuitDesigner(QMainWindow):
         if filename:
             try:
                 doc = self.canvas.generate_complete_document()
-                doc.generate_tex(filename.replace('.tex', ''))
+                doc.generate_tex(os.path.splitext(filename)[0])
                 QMessageBox.information(self, "Success", f"Complete document exported to {filename}")
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Failed to export document: {str(e)}")

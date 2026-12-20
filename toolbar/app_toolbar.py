@@ -78,7 +78,8 @@ class HorizontalActionsToolbar(QToolBar):
         self.dark_action.triggered.connect(lambda checked: self.parent_window.set_dark(checked))
         self.addAction(self.dark_action)
 
-        # Menu-only actions (Edit menu)
+        # Menu-only actions (File and Edit menus)
+        self.save_as_action = self._menu_action("Save As...", 'Ctrl+Shift+S', lambda: self.parent_window.save_circuit_as())
         self.undo_action = self._menu_action("Undo", QKeySequence.Undo, lambda: self.parent_window.canvas.undo())
         self.redo_action = self._menu_action("Redo", QKeySequence.Redo, lambda: self.parent_window.canvas.redo())
         self.select_all_action = self._menu_action("Select All", QKeySequence.SelectAll,

@@ -18,6 +18,7 @@ import theme
 from theme import shade
 from rulers import RulerManager
 from toolbar.app_toolbar import HorizontalActionsToolbar
+from logic import circuit_file
 from logic.router import route, segment_hits
 from logic.latex_label import render
 
@@ -1683,15 +1684,19 @@ class CodeViewer(QWidget):
 class LaTeXCircuitDesigner(QMainWindow):
     """Main application window"""
 
+    FILE_FILTER = f"Circuits (*{circuit_file.SUFFIX});;All Files (*)"
+
     def __init__(self):
         super().__init__()
         dark = theme.start_dark()
         theme.apply(dark)
         self.shown_code = None
+        self.path = None  # file of the open circuit
         self.main_toolbar = HorizontalActionsToolbar(self)
         self.setup_ui()
         self.setup_menu()
         self.setup_connections()
+        self.set_file(None)
         self.main_toolbar.dark_action.setChecked(dark)
 
     def set_dark(self, dark):
@@ -1699,7 +1704,6 @@ class LaTeXCircuitDesigner(QMainWindow):
         theme.settings().setValue("dark", dark)
 
     def setup_ui(self):
-        self.setWindowTitle("LaTeX Circuit Designer")
         self.setGeometry(100, 100, 1200, 800)
 
         self.addToolBar(self.main_toolbar)
@@ -1744,6 +1748,7 @@ class LaTeXCircuitDesigner(QMainWindow):
             file_menu.addAction(self.main_toolbar.new_action)
             file_menu.addAction(self.main_toolbar.open_action)
             file_menu.addAction(self.main_toolbar.save_action)
+            file_menu.addAction(self.main_toolbar.save_as_action)
             file_menu.addSeparator()
             file_menu.addAction(self.main_toolbar.export_tikz_action)
             file_menu.addAction(self.main_toolbar.export_pdf_action)
@@ -1790,20 +1795,83 @@ class LaTeXCircuitDesigner(QMainWindow):
 
     def new_circuit(self):
         """Create a new circuit (can be undone)"""
+        if not self.confirm_discard():
+            return
         self.canvas.cancel_connection()
         self.canvas.clear_guides()
         self.canvas.commit()
         self.canvas.load_state({"style": self.canvas.gate_style, "parts": [], "dots": [], "texts": [], "wires": []})
         self.canvas.commit()
+        self.set_file(None)
         self.update_code()
 
     def open_circuit(self):
         """Open a circuit file"""
-        QMessageBox.information(self, "Info", "Open functionality not yet implemented")
+        if not self.confirm_discard():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Open Circuit", "", self.FILE_FILTER)
+        if not path:
+            return
+        before = self.canvas.get_state()
+        try:
+            state = circuit_file.load(path, COMPONENT_TYPES, GATE_TYPES, GATE_STYLES)
+            try:
+                self.canvas.load_state(state)
+            except IndexError:  # a wire to a pin or dot that isn't there
+                self.canvas.load_state(before)
+                raise ValueError("This circuit file is damaged.")
+        except (OSError, ValueError) as e:
+            QMessageBox.critical(self, "Error", f"Could not open {path}\n\n{e}")
+            return
+        self.canvas.clear_guides()
+        self.canvas.history = [self.canvas.get_state()]
+        self.canvas.history_index = 0
+        self.set_file(path)
+        self.update_code()
 
     def save_circuit(self):
-        """Save the current circuit"""
-        QMessageBox.information(self, "Info", "Save functionality not yet implemented")
+        """Save to the open file, or ask for one. Returns whether it was saved."""
+        return self.write_circuit(self.path) if self.path else self.save_circuit_as()
+
+    def save_circuit_as(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Circuit", self.path or "untitled" + circuit_file.SUFFIX, self.FILE_FILTER)
+        return bool(path) and self.write_circuit(path)
+
+    def write_circuit(self, path):
+        self.canvas.cancel_connection()
+        self.canvas.commit()
+        try:
+            circuit_file.save(path, self.canvas.get_state())
+        except OSError as e:
+            QMessageBox.critical(self, "Error", f"Could not save {path}\n\n{e}")
+            return False
+        self.set_file(path)
+        self.statusBar().showMessage(f"Saved {path}")
+        return True
+
+    def set_file(self, path):
+        """The circuit on the canvas is now exactly what is in `path` (None: a new, empty one)."""
+        self.path = path
+        self.saved_state = self.canvas.get_state()
+        self.setWindowTitle(f"{os.path.basename(path) if path else 'Untitled'}[*] - LaTeX Circuit Designer")
+        self.setWindowModified(False)
+
+    def is_modified(self):
+        state = self.canvas.get_state()
+        empty = not any(state[key] for key in ("parts", "dots", "texts", "wires"))
+        return state != self.saved_state and not (empty and not self.path)
+
+    def confirm_discard(self):
+        """Offer to save unsaved changes. Returns False if the user wants to stay."""
+        if not self.is_modified():
+            return True
+        answer = QMessageBox.question(self, "Unsaved changes", "Save the changes to this circuit first?",
+                                      QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
+        return self.save_circuit() if answer == QMessageBox.Save else answer == QMessageBox.Discard
+
+    def closeEvent(self, event):
+        event.setAccepted(self.confirm_discard())
 
     def export_tikz(self):
         """Export TikZ code to file"""
@@ -1853,6 +1921,7 @@ class LaTeXCircuitDesigner(QMainWindow):
         self.update_code()
 
     def update_code(self):
+        self.setWindowModified(self.is_modified())
         code = self.canvas.get_all_tikz_code()
         if code != self.shown_code:  # leave edits, selection and scrolling alone until the circuit changes
             self.shown_code = code

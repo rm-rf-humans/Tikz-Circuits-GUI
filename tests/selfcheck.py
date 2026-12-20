@@ -1,11 +1,14 @@
 """Headless self-check, driven by real mouse and key events: python tests/selfcheck.py"""
+import copy
+import json
 import os
 import sys
+import tempfile
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtCore import Qt, QEvent, QPointF
-from PyQt5.QtGui import QMouseEvent
+from PyQt5.QtGui import QCloseEvent, QMouseEvent
 from PyQt5.QtTest import QTest
 import logic.gates as g
 from logic.router import route, segment_hits
@@ -18,6 +21,8 @@ app.processEvents()
 c = win.canvas
 vp = c.viewport()
 c.set_gate_style("US")  # whatever the saved preference is
+ask_to_save = win.confirm_discard
+win.confirm_discard = lambda: True  # no dialogs, except where they are tested
 
 
 def view(p):
@@ -328,4 +333,65 @@ win.new_circuit()
 assert not c.get_state()["parts"] and not c.get_state()["wires"]
 win.main_toolbar.undo_action.trigger()
 assert c.get_state()["parts"] or c.get_state()["texts"], "New must be undoable"
+
+# Save, open, unsaved changes. The dialogs are answered by the lambdas below.
+win.confirm_discard = ask_to_save
+answers, errors = [], []
+g.QMessageBox.question = lambda *a: answers.pop(0)
+g.QMessageBox.critical = lambda *a: errors.append(a[-1])
+with tempfile.TemporaryDirectory() as folder:
+    path = os.path.join(folder, "my circuit.circuit")
+    g.QFileDialog.getSaveFileName = lambda *a: (path, "")
+    g.QFileDialog.getOpenFileName = lambda *a: (path, "")
+    answers[:] = [g.QMessageBox.Discard]
+    win.new_circuit()
+    assert not win.is_modified() and not answers
+    a, b = place("INPUT", -200, 0), place("NAND", 0, 0)
+    b.setSelected(True)
+    key(Qt.Key_R)
+    drag(a.output_points[0].get_scene_pos(), b.input_points[1].get_scene_pos())
+    place("MUX 4:1", 200, 0)
+    c.scene.addItem(g.TextItem("≥ π\n" + source, QPointF(0, 250)))
+    c.commit()
+    saved = c.get_state()
+    win.main_toolbar.save_action.trigger()
+    assert not errors and not win.is_modified() and win.path == path and "my circuit" in win.windowTitle()
+
+    key(Qt.Key_A, Qt.ControlModifier)
+    win.main_toolbar.delete_action.trigger()
+    assert win.is_modified() and win.isWindowModified()
+    answers[:] = [g.QMessageBox.Cancel]
+    win.new_circuit()
+    assert win.path == path and win.is_modified()
+    closing = QCloseEvent()
+    answers[:] = [g.QMessageBox.Cancel]
+    win.closeEvent(closing)
+    assert not closing.isAccepted()
+    answers[:] = [g.QMessageBox.Discard]
+    win.main_toolbar.open_action.trigger()
+    assert c.get_state() == saved and not win.is_modified() and not answers
+    check_wires()
+
+    # A bad file is refused and leaves the circuit alone
+    with open(path, encoding="utf-8") as f:
+        good = json.load(f)
+    for where, bad in ((["format"], "other"), (["version"], 9), (["style"], []), (["wires"], None), (["texts"], [1]),
+                       (["parts", 0, 0], "NOPE"), (["parts", 0, 1], float("nan")), (["parts", 0, 1], "x"),
+                       (["parts", 0, 3], 45), (["wires", 0, 1, 1], 7), (["wires", 0, 1, 2], 7), (["wires", 0, 2], [])):
+        broken = target = copy.deepcopy(good)
+        for step in where[:-1]:
+            target = target[step]
+        target[where[-1]] = bad
+        with open(path, "w") as f:
+            json.dump(broken, f)
+        errors.clear()
+        win.open_circuit()
+        assert len(errors) == 1 and c.get_state() == saved, (where, bad, errors)
+    with open(path, "wb") as f:
+        f.write(b"\xff\x00 not json")
+    win.open_circuit()
+    assert len(errors) == 2 and c.get_state() == saved
+
+    errors.clear()
+    assert not win.write_circuit(os.path.join(folder, "missing", "x.circuit")) and errors
 print("selfcheck ok")

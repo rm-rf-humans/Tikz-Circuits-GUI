@@ -389,6 +389,7 @@ with tempfile.TemporaryDirectory() as folder:
     key(Qt.Key_R)
     drag(a.output_points[0].get_scene_pos(), b.input_points[1].get_scene_pos())
     place("MUX 4:1", 200, 0)
+    c.ruler_manager.add_horizontal_guide(210)
     c.scene.addItem(g.TextItem("≥ π\n" + source, QPointF(0, 250)))
     c.commit()
     saved = c.get_state()
@@ -413,7 +414,7 @@ with tempfile.TemporaryDirectory() as folder:
     # A bad file is refused and leaves the circuit alone
     with open(path, encoding="utf-8") as f:
         good = json.load(f)
-    for where, bad in ((["format"], "other"), (["version"], 9), (["style"], []), (["wires"], None), (["texts"], [1]),
+    for where, bad in ((["format"], "other"), (["version"], 9), (["style"], []), (["wires"], None), (["guides"], []), (["guides", "vertical"], ["x"]), (["texts"], [1]),
                        (["parts", 0, 0], "NOPE"), (["parts", 0, 1], float("nan")), (["parts", 0, 1], "x"),
                        (["parts", 0, 3], 45), (["wires", 0, 1, 1], 7), (["wires", 0, 1, 2], 7), (["wires", 0, 2], [])):
         broken = target = copy.deepcopy(good)

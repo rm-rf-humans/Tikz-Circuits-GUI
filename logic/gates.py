@@ -632,7 +632,9 @@ class CircuitCanvas(QGraphicsView):
         for n, part in enumerate(parts):
             refs.update({p: ("in", n, p.index) for p in part.input_points})
             refs.update({p: ("out", n, p.index) for p in part.output_points})
-        state = {} if items is not None else {"style": self.gate_style}
+        state = {} if items is not None else {
+            "style": self.gate_style,
+            "guides": {k: [round(p, 2) for p in v] for k, v in self.ruler_manager.get_guide_positions().items()}}
         return {
             **state,
             "parts": [(p.gate_type, *xy(p.pos()), p.angle, p.num_inputs, getattr(p, "label", "")) for p in parts],
@@ -666,12 +668,17 @@ class CircuitCanvas(QGraphicsView):
             item.setSelected(select)
 
     def load_state(self, state):
-        """Replace the circuit, keeping guides."""
+        """Replace the circuit and the guides."""
         self.set_hot_point(None)
         self.loading = True  # removing a focused text must not record history
         for item in self.scene.items():
             if isinstance(item, (GateItem, WireItem, JunctionPoint, TextItem)):
                 self.scene.removeItem(item)
+        self.clear_guides()
+        for y in state["guides"]["horizontal"]:
+            self.ruler_manager.add_horizontal_guide(y)
+        for x in state["guides"]["vertical"]:
+            self.ruler_manager.add_vertical_guide(x)
         self.gate_style = state["style"]
         self.style_changed.emit(self.gate_style)
         self.add_state(state)
@@ -1911,9 +1918,8 @@ class LaTeXCircuitDesigner(QMainWindow):
         if not self.confirm_discard():
             return
         self.canvas.cancel_connection()
-        self.canvas.clear_guides()
         self.canvas.commit()
-        self.canvas.load_state({"style": self.canvas.gate_style, "parts": [], "dots": [], "texts": [], "wires": []})
+        self.canvas.load_state({"style": self.canvas.gate_style, "guides": {"horizontal": [], "vertical": []}, "parts": [], "dots": [], "texts": [], "wires": []})
         self.canvas.commit()
         self.set_file(None)
         self.update_code()
@@ -1936,7 +1942,6 @@ class LaTeXCircuitDesigner(QMainWindow):
         except (OSError, ValueError) as e:
             QMessageBox.critical(self, "Error", f"Could not open {path}\n\n{e}")
             return
-        self.canvas.clear_guides()
         self.canvas.history = [self.canvas.get_state()]
         self.canvas.history_index = 0
         self.set_file(path)

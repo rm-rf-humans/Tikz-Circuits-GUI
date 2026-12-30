@@ -27,11 +27,19 @@ def load(path, kinds, gates, styles):
         raise ValueError("This is not a circuit file.")
     if data.get("version") != VERSION:
         raise ValueError("This circuit was saved by a newer version of the app.")
+    data.setdefault("guides", {"horizontal": [], "vertical": []})  # not in files of the first beta
     try:
+        for axis in ("horizontal", "vertical"):
+            check_numbers(data["guides"][axis])
         check(data, kinds, gates, styles)
     except (KeyError, TypeError, ValueError):
         raise ValueError("This circuit file is damaged.") from None
-    return {key: data[key] for key in ("style", "parts", "dots", "texts", "wires")}
+    return {key: data[key] for key in ("style", "guides", "parts", "dots", "texts", "wires")}
+
+
+def check_numbers(numbers):
+    if not all(type(n) in (int, float) and math.isfinite(n) and abs(n) < 1e6 for n in numbers):
+        raise ValueError
 
 
 def check(data, kinds, gates, styles):
@@ -41,7 +49,7 @@ def check(data, kinds, gates, styles):
             raise ValueError
 
     def position(x, y):
-        need(all(type(n) in (int, float) and math.isfinite(n) and abs(n) < 1e6 for n in (x, y)))
+        check_numbers((x, y))
 
     need(data["style"] in styles)
     for kind, x, y, angle, inputs, label in data["parts"]:

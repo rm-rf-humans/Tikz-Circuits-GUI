@@ -163,6 +163,7 @@ class GuideLineManager:
             
     def get_guide_positions(self):
         """Get all guide positions"""
+        self._prune()
         return {
             'horizontal': [guide.get_position() for guide in self.horizontal_guides],
             'vertical': [guide.get_position() for guide in self.vertical_guides]

@@ -11,6 +11,7 @@ from PyQt5.QtCore import Qt, QEvent, QPointF
 from PyQt5.QtGui import QCloseEvent, QMouseEvent
 from PyQt5.QtTest import QTest
 import logic.gates as g
+from logic.latex_label import escape_tex
 from logic.router import route, segment_hits
 
 app = QApplication(sys.argv)
@@ -327,6 +328,12 @@ saved = c.get_state()
 c.load_state(saved)
 assert c.get_state() == saved
 c.set_gate_style("US")
+
+# Labels: special characters are escaped, commands and math are not
+for typed, tex in (("A_1", r"A\_1"), ("50% & #1", r"50\% \& \#1"), (r"a_b $x_1$ c_d", r"a\_b $x_1$ c\_d"),
+                   (r"\textbf{x} 5\%", r"\textbf{x} 5\%"), ("cost $5", r"cost \$5"), ("x^2", r"x\^{}2"),
+                   ("{", r"\{"), ("a\\", r"a\textbackslash{}"), (source, source)):
+    assert escape_tex(typed) == tex, (typed, escape_tex(typed))
 
 # Zoom (clamped), rulers and guides
 c.zoom(2)

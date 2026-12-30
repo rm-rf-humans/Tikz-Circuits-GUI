@@ -20,7 +20,7 @@ from rulers import RulerManager
 from toolbar.app_toolbar import HorizontalActionsToolbar
 from logic import circuit_file
 from logic.router import route, segment_hits
-from logic.latex_label import render
+from logic.latex_label import escape_tex, render
 from logic.pdf_export import compile_pdf
 
 PX_PER_CM = 50  # scene pixels per TikZ centimetre
@@ -520,7 +520,7 @@ class CircuitCanvas(QGraphicsView):
 
     def label_edited(self, text):
         if "$" in text and not render(text, 13, shade(1).name()):
-            self.message.emit("Can't preview this LaTeX here. It is still exported exactly as typed.")
+            self.message.emit("Can't preview this LaTeX here. It is still exported as typed.")
         self.commit()
 
     # --- editing --------------------------------------------------------------------------
@@ -1361,7 +1361,7 @@ class TerminalItem(GateItem):
             anchor, at = "west", b
         return (f"    \\draw {tikz_point(self.local_to_scene(a))} -- {tikz_point(self.local_to_scene(b))};\n"
                 f"    \\node[anchor={anchor}, rotate={rot}] ({terminal_id}) at "
-                f"{tikz_point(self.local_to_scene(at))} {{{self.label}}};")
+                f"{tikz_point(self.local_to_scene(at))} {{{escape_tex(self.label)}}};")
 
 
 class CircuitPartItem(TerminalItem):
@@ -1445,7 +1445,7 @@ class CircuitPartItem(TerminalItem):
         lines = [f"    % {part_id}"] + [f"    \\draw {stroke};" for stroke in strokes]
         if self.label:
             lines.append(f"    \\node[anchor=south, rotate={tikz_angle(self.angle)}] at "
-                         f"{tikz_point(self.local_to_scene(QPointF(0, self.body_rect().top())))} {{{self.label}}};")
+                         f"{tikz_point(self.local_to_scene(QPointF(0, self.body_rect().top())))} {{{escape_tex(self.label)}}};")
         return "\n".join(lines)
 
 
@@ -1514,7 +1514,7 @@ class TextItem(QGraphicsTextItem):
             self.scene().views()[0].label_edited(self.toPlainText())
 
     def get_tikz_code(self):
-        text = self.toPlainText().replace("\n", r" \\ ")
+        text = escape_tex(self.toPlainText()).replace("\n", r" \\ ")
         return f"    \\node[align=center] at {tikz_point(self.mapToScene(self.boundingRect().center()))} {{{text}}};"
 
 

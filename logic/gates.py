@@ -44,7 +44,7 @@ BLOCK_SPECS = {
     "Half Adder": (["A", "B"], ["S", "C"]),
     "Full Adder": (["A", "B", "Cin"], ["S", "Cout"]),
 }
-CIRCUIT_TYPES = ["Resistor", "Capacitor", "Inductor", "VoltageSource", "CurrentSource"]
+CIRCUIT_TYPES = ["Resistor", "Capacitor", "Inductor", "VoltageSource", "CurrentSource", "Diode", "Ground"]
 COMPONENT_TYPES = GATE_TYPES + TERMINAL_TYPES + list(BLOCK_SPECS) + CIRCUIT_TYPES
 
 GRID = 25  # pins sit on multiples of this around a part's origin, so snapped parts always line up
@@ -957,7 +957,7 @@ class ConnectionPoint(WirePoint):
         self.setParentItem(parent_gate)
 
     def direction(self):
-        out = self.parent_gate.get_rotation_transform().map(QPointF(-1 if self.point_type == 'input' else 1, 0))
+        out = self.parent_gate.get_rotation_transform().map(QPointF(*self.parent_gate.FACING[self.point_type]))
         return round(out.x()), round(out.y())
 
 
@@ -969,6 +969,7 @@ class GateItem(QGraphicsItem):
 
     PIN_X = 2 * GRID  # distance of the pins from the centre
     style = "US"
+    FACING = {'input': (-1, 0), 'output': (1, 0)}  # which way wires leave the pins, unrotated
     digital = True  # pins are inputs and outputs, with rules about what may be joined
 
     def __init__(self, gate_type, x, y, inputs=2):
@@ -1367,19 +1368,32 @@ class CircuitPartItem(TerminalItem):
     """Two-pin circuit part with an optional value above it. Double-click to change the value."""
 
     digital = False
+
+    def __init__(self, kind, x, y, label):
+        if kind == "Ground":
+            self.FACING = {'input': (0, -1)}
+        super().__init__(kind, x, y, label)
     def set_style(self, style):
         self.prepareGeometryChange()  # width and height are those of the label, so they stay
         self.style = style
         self.update()
 
     def pin_layout(self):
+        if self.gate_type == "Ground":
+            return [('input', QPointF(0, 0))]
         return [('input', QPointF(-self.PIN_X, 0)), ('output', QPointF(self.PIN_X, 0))]
 
     def symbol(self):
         """Everything but the label; canvas and export both draw this."""
         path = QPainterPath()
+        if self.gate_type == "Ground":
+            path.lineTo(0, 15)
+            for y, half in ((15, 14), (20, 9), (25, 4)):
+                path.moveTo(-half, y)
+                path.lineTo(half, y)
+            return path
         iec = self.style == "IEC"
-        edge = {"Resistor": 25, "Capacitor": 4, "Inductor": 24}.get(self.gate_type, 20)
+        edge = {"Resistor": 25, "Capacitor": 4, "Inductor": 24, "Diode": 10}.get(self.gate_type, 20)
         through = iec and self.gate_type == "VoltageSource"  # the IEC symbol is a circle on the wire
         for x in (-edge, edge):
             path.moveTo(math.copysign(self.PIN_X, x), 0)
@@ -1395,6 +1409,10 @@ class CircuitPartItem(TerminalItem):
             for x in (-edge, edge):
                 path.moveTo(x, -15)
                 path.lineTo(x, 15)
+        elif self.gate_type == "Diode":
+            path.addPolygon(polyline([(-10, -11), (-10, 11), (10, 0), (-10, -11)]))
+            path.moveTo(10, -11)
+            path.lineTo(10, 11)
         elif self.gate_type == "Inductor":
             path.moveTo(-24, 0)
             for n in range(4):
@@ -1416,7 +1434,9 @@ class CircuitPartItem(TerminalItem):
         return self.symbol().boundingRect()
 
     def label_rect(self):
-        return QRectF(-self.width / 2, self.body_rect().top() - self.height - 2, self.width, self.height)
+        body = self.body_rect()
+        y = body.bottom() + 2 if self.gate_type == "Ground" else body.top() - self.height - 2
+        return QRectF(-self.width / 2, y, self.width, self.height)
 
     def boundingRect(self):
         return super().boundingRect() | self.get_rotation_transform().mapRect(self.label_rect())
@@ -1446,8 +1466,10 @@ class CircuitPartItem(TerminalItem):
                 strokes[-1] += f" .. controls {point} and {points[n + 1]} .. {points[n + 2]}"
         lines = [f"    % {part_id}"] + [f"    \\draw {stroke};" for stroke in strokes]
         if self.label:
-            lines.append(f"    \\node[anchor=south, rotate={tikz_angle(self.angle)}] at "
-                         f"{tikz_point(self.local_to_scene(QPointF(0, self.body_rect().top())))} {{{escape_tex(self.label)}}};")
+            body = self.body_rect()
+            anchor, y = ("north", body.bottom()) if self.gate_type == "Ground" else ("south", body.top())
+            lines.append(f"    \\node[anchor={anchor}, rotate={tikz_angle(self.angle)}] at "
+                         f"{tikz_point(self.local_to_scene(QPointF(0, y)))} {{{escape_tex(self.label)}}};")
         return "\n".join(lines)
 
 

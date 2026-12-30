@@ -305,7 +305,7 @@ assert c.gate_style == "US" and c.get_all_tikz_code() == us_code
 # Circuit parts: wired in any direction, several wires to a pin, restyled, exported as drawn
 win.new_circuit()
 win.tool_panel.value_edit.setText(r"$10\,k\Omega$")
-parts = [place(kind, -300 + 150 * n, 0) for n, kind in enumerate(g.CIRCUIT_TYPES)]
+parts = [place(kind, -300 + 150 * (n % 5), -200 * (n // 5)) for n, kind in enumerate(g.CIRCUIT_TYPES)]
 win.tool_panel.value_edit.clear()
 below = place("Resistor", -300, 150)
 for end in ("input_points", "output_points"):  # left to left, right to right
@@ -324,7 +324,7 @@ for item in parts:
     key(Qt.Key_R)
 check_wires()
 code = c.get_all_tikz_code()
-assert code.count("k\\Omega") == 5 and ".. controls" in code
+assert code.count("k\\Omega") == 7 and ".. controls" in code
 c.set_gate_style("IEC")
 assert c.get_all_tikz_code() != code
 check_wires()

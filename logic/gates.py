@@ -62,7 +62,9 @@ COMPONENT_KEYS = {
 
 # TikZ "X gate US" input-to-output length = minimum width + this offset (pt), measured with pdflatex.
 TIKZ_GATE_LENGTH_OFFSET_PT = {"and": 0.4, "or": -4.16, "xor": 2.22, "nand": 4.6,
-                              "nor": 0.01, "xnor": 6.39, "not": -1.79, "buffer": -5.49}
+                              "nor": 0.01, "xnor": 6.39, "not": 4.6, "buffer": 0.9}
+TIKZ_TRIANGLE_SLOPE = 0.878  # triangles grow by this much per unit of minimum width, other gates by 1
+CLIPBOARD_FORMAT = "application/x-tikz-circuit"
 
 
 def tikz_point(p):
@@ -993,7 +995,7 @@ class GateItem(QGraphicsItem):
     def size(self):
         if self.style == "IEC":
             return 50, max(50, max(abs(p.y()) for _, p in self.pin_layout()) * 2 + 30)
-        return 80, 60
+        return (40, 39) if self.gate_type in ("NOT", "BUF") else (80, 60)
 
     def set_style(self, style):
         self.prepareGeometryChange()
@@ -1015,7 +1017,7 @@ class GateItem(QGraphicsItem):
         """Where the drawn shape ends on the output side, negation circle included."""
         if self.style == "IEC":
             return 32.4 if self.gate_type in ("NAND", "NOR", "XNOR", "NOT") else 25
-        return {"NAND": 45, "NOR": 45, "XNOR": 45, "NOT": 35}.get(self.gate_type, 40)
+        return {"NAND": 45, "NOR": 45, "XNOR": 45, "NOT": 27, "BUF": 20}.get(self.gate_type, 40)
 
     def leads(self):
         """Lines joining the pins to the body, drawn underneath it."""
@@ -1168,19 +1170,14 @@ class GateItem(QGraphicsItem):
 
     def draw_not_gate(self, painter):
         """Draw NOT gate shape (triangle with circle)"""
-        triangle = QPolygonF([
-            QPointF(0, -self.height/2 * 0.6), # Make triangle a bit smaller
-            QPointF(0, self.height/2 * 0.6),
-            QPointF(self.width - 10, 0) # Point of triangle before circle
-        ])
-        painter.drawPolygon(triangle)
-        self.draw_negation_circle(painter, self.width - 10, 0) # Circle at output of triangle
+        self.draw_buffer_gate(painter)
+        painter.drawEllipse(QPointF(self.width + 3.5, 0), 3.5, 3.5)
 
     def draw_buffer_gate(self, painter):
         """Draw buffer shape (triangle, no circle)"""
         painter.drawPolygon(QPolygonF([
-            QPointF(0, -self.height/2 * 0.6),
-            QPointF(0, self.height/2 * 0.6),
+            QPointF(0, -self.height/2),
+            QPointF(0, self.height/2),
             QPointF(self.width, 0)
         ]))
 
@@ -1216,6 +1213,8 @@ class GateItem(QGraphicsItem):
             fill = "fill=white, "  # hides the lead ends under the body
             shape = "CDH" if self.style == "CDH" and name in ("and", "nand") else "US"
             length_cm = (self.width / 2 + self.tip_x()) / PX_PER_CM - TIKZ_GATE_LENGTH_OFFSET_PT[name] / PT_PER_CM
+            if name in ("not", "buffer"):
+                length_cm /= TIKZ_TRIANGLE_SLOPE
             size = f"minimum width={length_cm:.2f}cm"
         rotation_spec = f", rotate={tikz_angle(self.angle)}" if self.angle else ""
         lines = [f"    \\draw {tikz_point(self.local_to_scene(a))} -- {tikz_point(self.local_to_scene(b))};"

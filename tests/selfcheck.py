@@ -7,15 +7,19 @@ import tempfile
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from PyQt5.QtWidgets import QApplication
-from PyQt5.QtCore import Qt, QEvent, QPointF
+from PyQt5.QtCore import QMimeData, Qt, QEvent, QPoint, QPointF, QSettings
 from PyQt5.QtGui import QCloseEvent, QMouseEvent
 from PyQt5.QtTest import QTest
 import logic.gates as g
+import workspace as w
 from logic.latex_label import escape_tex
 from logic.router import route, segment_hits
 
 app = QApplication(sys.argv)
-win = g.LaTeXCircuitDesigner()
+settings_folder = tempfile.TemporaryDirectory()  # leave the user's preferences alone
+QSettings.setDefaultFormat(QSettings.IniFormat)
+w.theme.settings = lambda: QSettings(os.path.join(settings_folder.name, "test.ini"), QSettings.IniFormat)
+win = w.LaTeXCircuitDesigner()
 win.resize(1400, 900)
 win.show()
 app.processEvents()
@@ -129,7 +133,7 @@ click(out.get_scene_pos())
 click((0, 100))
 assert len(all_of(g.JunctionPoint)) == 1
 click(b.output_points[0].get_scene_pos())
-assert c.connecting and "two outputs" in win.statusBar().currentMessage()
+assert c.connecting and "two outputs" in win.hint.text()
 key(Qt.Key_Escape)
 assert not c.connecting and c.get_state() == before
 
@@ -304,9 +308,10 @@ assert c.gate_style == "US" and c.get_all_tikz_code() == us_code
 
 # Circuit parts: wired in any direction, several wires to a pin, restyled, exported as drawn
 win.new_circuit()
-win.tool_panel.value_edit.setText(r"$10\,k\Omega$")
+QTest.keyClicks(win.tool_panel.value_edit, r"$10\,k\Omega$")
 parts = [place(kind, -300 + 150 * (n % 5), -200 * (n // 5)) for n, kind in enumerate(g.CIRCUIT_TYPES)]
 win.tool_panel.value_edit.clear()
+c.new_label = ""
 below = place("Resistor", -300, 150)
 for end in ("input_points", "output_points"):  # left to left, right to right
     drag(getattr(parts[0], end)[0].get_scene_pos(), getattr(below, end)[0].get_scene_pos())
@@ -333,6 +338,97 @@ c.load_state(saved)
 assert c.get_state() == saved
 c.set_gate_style("US")
 
+# Properties: change what is selected, or set up the next part
+win.new_circuit()
+panel = win.tool_panel
+gate, feeds = place("AND", 0, 0), [place("INPUT", -200, y) for y in (-50, 0, 50, 100)]
+assert not panel.x_box.isEnabled() and panel.inputs_combo.isEnabled()
+gate.setSelected(True)
+assert win.main_toolbar.title.text() == "AND"
+
+
+def choose(combo, text):
+    combo.setCurrentText(text)
+    combo.activated.emit(combo.currentIndex())
+
+
+choose(panel.inputs_combo, "4")
+assert len(gate.input_points) == 4 and c.new_inputs == 2
+for feed, pin in zip(feeds, gate.input_points):
+    drag(feed.output_points[0].get_scene_pos(), pin.get_scene_pos())
+assert len(all_of(g.WireItem)) == 4
+check_wires()
+c.scene.clearSelection()
+gate.setSelected(True)
+choose(panel.inputs_combo, "3")
+assert len(gate.input_points) == 3 and len(all_of(g.WireItem)) == 3 and "inputs=nnn," in c.get_all_tikz_code()
+check_wires()
+win.main_toolbar.undo_action.trigger()
+assert len(all_of(g.WireItem)) == 4 and part("AND").num_inputs == 4
+part("AND").setSelected(True)
+panel.x_box.setValue(2)
+panel.y_box.setValue(1)
+assert g.xy(part("AND").pos()) == (100, -50)
+choose(panel.angle_combo, "90\u00b0")
+assert part("AND").angle == 90
+check_wires()
+c.scene.clearSelection()
+part("INPUT").setSelected(True)
+panel.value_edit.selectAll()
+QTest.keyClicks(panel.value_edit, "En")
+QTest.keyClick(panel.value_edit, Qt.Key_Return)
+assert part("INPUT").label == "En" and c.history[c.history_index] == c.get_state() and not c.new_label
+
+assert not panel.inputs_combo.isEnabled()  # an input terminal has none
+
+# Copy, cut, paste; the clipboard may hold anything
+win.new_circuit()
+a, b = place("INPUT", -200, 0), place("NOT", 0, 0)
+drag(a.output_points[0].get_scene_pos(), b.input_points[0].get_scene_pos())
+win.main_toolbar.select_all_action.trigger()
+win.main_toolbar.copy_action.trigger()
+win.main_toolbar.paste_action.trigger()
+win.main_toolbar.paste_action.trigger()
+assert len(all_of(g.GateItem)) == 6 and len(all_of(g.WireItem)) == 3
+assert len({g.xy(i.pos()) for i in all_of(g.GateItem)}) == 6
+win.main_toolbar.cut_action.trigger()
+assert len(all_of(g.GateItem)) == 4
+for junk in (b"", b"[]", b"{}", b"\xff"):
+    data = QMimeData()
+    data.setData(g.CLIPBOARD_FORMAT, junk)
+    app.clipboard().setMimeData(data)
+    win.main_toolbar.paste_action.trigger()
+    assert len(all_of(g.GateItem)) == 4 and "clipboard" in win.hint.text()
+
+# Tools: Hand and Space move the view and never the circuit, Zoom zooms; every part has a button
+before = c.get_state()
+c.set_zoom(1)
+c.centerOn(0, 0)
+for start, stop in ((lambda: key(Qt.Key_H), lambda: key(Qt.Key_Escape)),
+                    (lambda: QTest.keyPress(c, Qt.Key_Space), lambda: QTest.keyRelease(c, Qt.Key_Space))):
+    start()
+    old = c.horizontalScrollBar().value()
+    middle = vp.rect().center()
+    QTest.mousePress(vp, Qt.LeftButton, pos=middle)
+    app.sendEvent(vp, QMouseEvent(QEvent.MouseMove, QPointF(middle - QPoint(60, 0)), Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+    QTest.mouseRelease(vp, Qt.LeftButton, pos=middle - QPoint(60, 0))
+    assert c.horizontalScrollBar().value() == old + 60
+    stop()
+    assert c.current_tool == "select" and c.dragMode() == c.RubberBandDrag and c.isInteractive()
+key(Qt.Key_Z)
+click((0, 0))
+assert abs(c.transform().m11() - 1.25) < 1e-9 and "125%" in win.document_label.text()
+key(Qt.Key_Escape)
+win.main_toolbar.fit_action.trigger()
+assert all(vp.rect().contains(c.mapFromScene(i.pos())) for i in all_of(g.GateItem))
+c.set_zoom(1)
+c.centerOn(0, 0)
+assert c.get_state() == before
+assert set(win.tool_strip.actions_by_tool) == set(w.TOOLS) | set(g.COMPONENT_TYPES)
+win.tool_strip.actions_by_tool["NOR"].trigger()
+assert c.current_tool == "NOR" and win.tool_strip.group_buttons[0].defaultAction().data() == "NOR"
+c.set_tool("select")
+
 # Labels: special characters are escaped, commands and math are not
 for typed, tex in (("A_1", r"A\_1"), ("50% & #1", r"50\% \& \#1"), (r"a_b $x_1$ c_d", r"a\_b $x_1$ c\_d"),
                    (r"\textbf{x} 5\%", r"\textbf{x} 5\%"), ("cost $5", r"cost \$5"), ("x^2", r"x\^{}2"),
@@ -343,10 +439,23 @@ for typed, tex in (("A_1", r"A\_1"), ("50% & #1", r"50\% \& \#1"), (r"a_b $x_1$ 
 c.zoom(2)
 c.zoom(10)
 assert abs(c.transform().m11() - 2) < 1e-9
-c.reset_zoom()
+c.set_zoom(1)
 hr, _ = c.ruler_manager.get_rulers()
 hr.set_offset(-200)
 assert hr.world_to_widget(hr.widget_to_world(37)) == 37 and hr.world_to_widget(-200) == 0
+c.clear_guides()
+hr, vr = c.ruler_manager.get_rulers()
+assert vr.height() > 200
+c.centerOn(0, 0)
+QTest.mouseClick(hr, Qt.LeftButton, pos=QPoint(80, 10))
+QTest.mousePress(hr, Qt.LeftButton, pos=QPoint(80, 10))
+QTest.mouseRelease(hr, Qt.LeftButton, pos=QPoint(80, hr.height() + 90))
+guides = c.get_state()["guides"]
+assert guides["vertical"] == [round(hr.widget_to_world(80), 2)] and guides["horizontal"] == [round(vr.widget_to_world(90), 2)]
+win.main_toolbar.undo_action.trigger()
+assert not c.get_state()["guides"]["horizontal"]
+win.main_toolbar.clear_guides_action.trigger()
+assert not c.get_state()["guides"]["vertical"]
 guide = c.ruler_manager.guide_manager.add_vertical_guide(100)
 guide.setPos(30, 50)
 assert guide.get_position() == 130 and guide.pos().y() == 0
@@ -357,7 +466,7 @@ label = g.TextItem(source, QPointF(0, 250))
 c.scene.addItem(label)
 code = c.get_all_tikz_code()
 for dark in (True, False):
-    g.theme.apply(dark)
+    w.theme.apply(dark)
     app.processEvents()
     assert (g.shade(0).lightness() < 60) == dark and abs(g.shade(0).lightness() - g.shade(1).lightness()) > 150
     assert label.defaultTextColor() == g.shade(1)
@@ -375,13 +484,13 @@ assert c.get_state()["parts"] or c.get_state()["texts"], "New must be undoable"
 # Save, open, unsaved changes. The dialogs are answered by the lambdas below.
 win.confirm_discard = ask_to_save
 answers, errors = [], []
-g.QMessageBox.question = lambda *a: answers.pop(0)
-g.QMessageBox.critical = lambda *a: errors.append(a[-1])
+w.QMessageBox.question = lambda *a: answers.pop(0)
+w.QMessageBox.critical = lambda *a: errors.append(a[-1])
 with tempfile.TemporaryDirectory() as folder:
     path = os.path.join(folder, "my circuit.circuit")
-    g.QFileDialog.getSaveFileName = lambda *a: (path, "")
-    g.QFileDialog.getOpenFileName = lambda *a: (path, "")
-    answers[:] = [g.QMessageBox.Discard]
+    w.QFileDialog.getSaveFileName = lambda *a: (path, "")
+    w.QFileDialog.getOpenFileName = lambda *a: (path, "")
+    answers[:] = [w.QMessageBox.Discard]
     win.new_circuit()
     assert not win.is_modified() and not answers
     a, b = place("INPUT", -200, 0), place("NAND", 0, 0)
@@ -399,14 +508,14 @@ with tempfile.TemporaryDirectory() as folder:
     key(Qt.Key_A, Qt.ControlModifier)
     win.main_toolbar.delete_action.trigger()
     assert win.is_modified() and win.isWindowModified()
-    answers[:] = [g.QMessageBox.Cancel]
+    answers[:] = [w.QMessageBox.Cancel]
     win.new_circuit()
     assert win.path == path and win.is_modified()
     closing = QCloseEvent()
-    answers[:] = [g.QMessageBox.Cancel]
+    answers[:] = [w.QMessageBox.Cancel]
     win.closeEvent(closing)
     assert not closing.isAccepted()
-    answers[:] = [g.QMessageBox.Discard]
+    answers[:] = [w.QMessageBox.Discard]
     win.main_toolbar.open_action.trigger()
     assert c.get_state() == saved and not win.is_modified() and not answers
     check_wires()
@@ -426,6 +535,13 @@ with tempfile.TemporaryDirectory() as folder:
         errors.clear()
         win.open_circuit()
         assert len(errors) == 1 and c.get_state() == saved, (where, bad, errors)
+    del good["guides"]  # as saved by the first beta
+    with open(path, "w") as f:
+        json.dump(good, f)
+    win.open_circuit()
+    assert c.get_state()["guides"] == {"horizontal": [], "vertical": []}
+    saved = c.get_state()
+    assert saved["parts"] and not win.is_modified()
     with open(path, "wb") as f:
         f.write(b"\xff\x00 not json")
     win.open_circuit()

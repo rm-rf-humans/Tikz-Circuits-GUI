@@ -1,28 +1,19 @@
 import json
-import sys
-import os
 import re
 import math
-from PyQt5.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QHBoxLayout,
-                             QWidget, QToolBar, QAction, QGraphicsView, QGraphicsScene,
-                             QGraphicsItem, QGraphicsRectItem, QGraphicsTextItem,
-                             QToolBox, QPushButton, QLabel, QSpinBox, QLineEdit,
-                             QTextEdit, QSplitter, QFileDialog, QMessageBox, QGroupBox,
-                             QFormLayout, QComboBox, QGraphicsEllipseItem, QGraphicsPolygonItem,
-                             QGraphicsPathItem, QGridLayout, QFrame, QInputDialog)
-from PyQt5.QtCore import Qt, QEvent, QMimeData, QRect, QRectF, QPointF, pyqtSignal, QTimer, QLineF
-from PyQt5.QtGui import QPen, QBrush, QColor, QFont, QPainter, QPixmap, QPolygonF, QPainterPath, QPainterPathStroker, QTransform, QFontInfo, QFontMetricsF
+from PyQt5 import sip
+from PyQt5.QtWidgets import (QApplication, QWidget, QGraphicsView, QGraphicsScene, QGraphicsItem, QGraphicsTextItem,
+                             QGraphicsEllipseItem, QGridLayout, QFrame, QInputDialog)
+from PyQt5.QtCore import Qt, QEvent, QMimeData, QRect, QRectF, QPointF, pyqtSignal, QLineF
+from PyQt5.QtGui import QPen, QBrush, QColor, QFont, QPainter, QPolygonF, QPainterPath, QPainterPathStroker, QTransform, QFontInfo, QFontMetricsF
 from pylatex import Document, Command, NoEscape
 
 
-import theme
-from theme import shade
+from theme import SELECTION, shade
 from rulers import GuideLine, RulerManager
-from toolbar.app_toolbar import HorizontalActionsToolbar
 from logic import circuit_file
 from logic.router import route, segment_hits
 from logic.latex_label import escape_tex, render
-from logic.pdf_export import compile_pdf
 
 PX_PER_CM = 50  # scene pixels per TikZ centimetre
 PT_PER_CM = 28.4528
@@ -134,8 +125,10 @@ class CircuitCanvas(QGraphicsView):
     message = pyqtSignal(str)       # hint or problem for the status bar
     tool_changed = pyqtSignal(str)
     style_changed = pyqtSignal(str)
+    selection_changed = pyqtSignal()
     changed = pyqtSignal()          # the circuit, by an edit or by undo
     zoomed = pyqtSignal(float)
+    grid_toggled = pyqtSignal(bool)
     CURSORS = {"select": Qt.ArrowCursor, "text": Qt.IBeamCursor, "zoom": Qt.PointingHandCursor}
 
     def __init__(self):
@@ -144,6 +137,8 @@ class CircuitCanvas(QGraphicsView):
         # Wires change geometry whenever their endpoints move; a BSP index goes stale and breaks hit-testing.
         self.scene.setItemIndexMethod(QGraphicsScene.NoIndex)
         self.setScene(self.scene)
+        # the scene also reports a change while it is being destroyed at exit
+        self.scene.selectionChanged.connect(lambda: sip.isdeleted(self.scene) or self.selection_changed.emit())
 
         # Set up the view
         self.setDragMode(QGraphicsView.RubberBandDrag)
@@ -159,7 +154,7 @@ class CircuitCanvas(QGraphicsView):
         self.hot_point = None          # highlighted pin/junction under the mouse
         self.press_pos = None          # where the left button went down, to tell clicks from drags
         self.pressed_junction = None
-        self.tool_panel = None  # set by the main window; supplies input count / label for new parts
+        self.new_inputs, self.new_label = 2, ""  # for the next parts, set in the Properties panel
         self.context_menu = None       # set by the main window
         self.right_click_used = False  # it cancelled a tool or removed a guide, so no menu
         self.pastes = 0
@@ -225,6 +220,8 @@ class CircuitCanvas(QGraphicsView):
         self.cancel_connection()
         self.scene.setFocusItem(None)  # finish editing a label
         self.current_tool = tool
+        if tool in COMPONENT_TYPES:
+            self.scene.clearSelection()  # Properties now describe the parts to come
         self.pan(tool == "hand")
         self.setFocus()  # single-key shortcuts work right after clicking a tool button
         self.tool_changed.emit(tool)
@@ -538,8 +535,6 @@ class CircuitCanvas(QGraphicsView):
                 self.zoom(1.25)
             elif key == Qt.Key_Minus:
                 self.zoom(0.8)
-            elif key == Qt.Key_0:
-                self.reset_zoom()
             else:
                 super().keyPressEvent(event)
         elif key == Qt.Key_Escape:
@@ -587,10 +582,7 @@ class CircuitCanvas(QGraphicsView):
 
     def place_component(self, scene_pos):
         pos = self.snap_position_to_grid(scene_pos)
-        inputs, label = 2, ""
-        if self.tool_panel:
-            inputs = int(self.tool_panel.inputs_combo.currentText())
-            label = self.tool_panel.value_edit.text().strip()
+        inputs, label = self.new_inputs, self.new_label.strip()
         if self.current_tool in TERMINAL_TYPES and not label:
             label = self.next_terminal_label(self.current_tool)
         part = make_component(self.current_tool, pos.x(), pos.y(), inputs, label)
@@ -628,6 +620,18 @@ class CircuitCanvas(QGraphicsView):
             self.commit()
         else:
             self.message.emit("Select a part first, then press R to rotate it.")
+
+    def set_inputs(self, count):
+        """Give the selected gates this many inputs; wires on pins that go are removed."""
+        self.set_hot_point(None)
+        for item in self.scene.selectedItems():
+            if isinstance(item, GateItem) and item.gate_type in GATE_TYPES and item.gate_type not in ("NOT", "BUF"):
+                for pin in item.set_inputs(count):
+                    for wire in list(pin.connected_wires):
+                        if wire.scene():
+                            self.remove_wire(wire)
+                    self.scene.removeItem(pin)
+        self.commit()
 
     def copy_selected(self):
         """Selection to the clipboard. Returns whether there was any."""
@@ -815,6 +819,7 @@ class CircuitCanvas(QGraphicsView):
     def toggle_grid_display(self):
         """Toggle grid display on/off"""
         self.show_grid = not self.show_grid
+        self.grid_toggled.emit(self.show_grid)
         self.viewport().update()
 
     def set_grid_size(self, size):
@@ -847,9 +852,6 @@ class CircuitCanvas(QGraphicsView):
         view = self.viewport().size()
         self.set_zoom(min(view.width() / area.width(), view.height() / area.height(), 2.2) * 0.9)
         self.centerOn(area.center())
-
-    def reset_zoom(self):
-        self.set_zoom(1)
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.ControlModifier:
@@ -1003,7 +1005,7 @@ class WirePoint(QGraphicsEllipseItem):
         self.update()
 
     def paint(self, painter, option, widget):
-        painter.setPen(QPen(QColor(255, 0, 0) if self.isSelected() else shade(0.6), 1))
+        painter.setPen(QPen(SELECTION if self.isSelected() else shade(0.6), 1))
         painter.setBrush(QBrush(self.highlight or shade(0.2)))
         painter.drawEllipse(self.rect())
 
@@ -1079,6 +1081,7 @@ class GateItem(QGraphicsItem):
 
     PIN_X = 2 * GRID  # distance of the pins from the centre
     style = "US"
+    pen_width, symbol_size = 2, 11  # larger in icons
     FACING = {'input': (-1, 0), 'output': (1, 0)}  # which way wires leave the pins, unrotated
     digital = True  # pins are inputs and outputs, with rules about what may be joined
 
@@ -1161,6 +1164,19 @@ class GateItem(QGraphicsItem):
         self.update_connected_wires()
         self.update()
 
+    def set_inputs(self, count):
+        """Change the number of inputs. Returns the pins that went, still holding their wires."""
+        self.prepareGeometryChange()
+        self.num_inputs = count
+        self.width, self.height = self.size()
+        gone, self.input_points = self.input_points[count:], self.input_points[:count]
+        for n in range(len(self.input_points), count):
+            self.input_points.append(ConnectionPoint(self, 'input', n, 0, 0))
+        self.place_pins()
+        self.update_connected_wires()
+        self.update()
+        return gone
+
     def get_rotation_transform(self):
         """Get the rotation transform used for this gate"""
         return QTransform().rotate(self.angle)
@@ -1191,9 +1207,11 @@ class GateItem(QGraphicsItem):
     def paint(self, painter, option, widget):
         painter.setRenderHint(QPainter.Antialiasing)
 
-        pen = QPen(shade(1), 2)
         if self.isSelected():
-            pen.setColor(QColor(255, 0, 0)) # Highlight selected item
+            painter.setPen(QPen(SELECTION, 1))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(self.boundingRect().adjusted(2, 2, -2, -2))
+        pen = QPen(SELECTION if self.isSelected() else shade(1), self.pen_width)
         painter.setPen(pen)
         painter.setBrush(QBrush(shade(0))) # Gate body color
 
@@ -1208,7 +1226,7 @@ class GateItem(QGraphicsItem):
         if self.style == "IEC":
             body = self.body_rect()
             painter.drawRect(body)
-            painter.setFont(QFont("Arial", 11))
+            painter.setFont(QFont("Arial", self.symbol_size))
             painter.drawText(body.adjusted(0, 3, 0, 0), Qt.AlignHCenter | Qt.AlignTop, IEC_SYMBOLS[self.gate_type])
             if self.tip_x() > body.right():
                 r = (self.tip_x() - body.right()) / 2
@@ -1624,7 +1642,7 @@ class TextItem(QGraphicsTextItem):
         m = self.MARGIN
         math.render(painter, self.boundingRect().adjusted(m, m, -m, -m))
         if self.isSelected():
-            painter.setPen(QPen(QColor(255, 0, 0), 1, Qt.DashLine))
+            painter.setPen(QPen(SELECTION, 1, Qt.DashLine))
             painter.setBrush(Qt.NoBrush)
             painter.drawRect(self.boundingRect().adjusted(1, 1, -1, -1))
 
@@ -1696,7 +1714,7 @@ class WireItem(QGraphicsItem):
     def paint(self, painter, option, widget):
         # Set pen based on selection state
         width = self.selected_width if self.isSelected() else self.wire_width
-        painter.setPen(QPen(QColor(255, 0, 0) if self.isSelected() else shade(1), width))
+        painter.setPen(QPen(SELECTION if self.isSelected() else shade(1), width))
         painter.drawPolyline(polyline(self.points))
 
     def shape(self):
@@ -1773,393 +1791,3 @@ class CanvasWithRulers(QWidget):
 
     def on_rulers_toggled(self, visible):
         self.corner.setVisible(visible)
-
-class ToolPanel(QWidget):
-    """Tool panel with gate selection and properties, now using QToolBox."""
-
-    tool_selected = pyqtSignal(str)
-
-    def __init__(self):
-        super().__init__()
-        self.setup_ui()
-
-    def setup_ui(self):
-        # Main layout for the ToolPanel
-        main_layout = QVBoxLayout(self)
-
-        # Create the QToolBox
-        self.tool_box = QToolBox()
-        main_layout.addWidget(self.tool_box)
-
-        gates_page = QWidget()
-        gates_layout = QVBoxLayout(gates_page)
-
-        for gate in GATE_TYPES:
-            btn = QPushButton(gate)
-            btn.setToolTip(gate + shortcut_hint(gate))
-            btn.clicked.connect(lambda checked, g=gate: self.tool_selected.emit(g))
-            gates_layout.addWidget(btn)
-
-        gates_layout.addStretch()
-        self.tool_box.addItem(gates_page, "Logic Gates")
-
-        digital_page = QWidget()
-        digital_layout = QVBoxLayout(digital_page)
-        for component in TERMINAL_TYPES + list(BLOCK_SPECS):
-            btn = QPushButton(component)
-            btn.setToolTip(component + shortcut_hint(component))
-            btn.clicked.connect(lambda checked, c=component: self.tool_selected.emit(c))
-            digital_layout.addWidget(btn)
-        digital_layout.addStretch()
-        self.tool_box.addItem(digital_page, "Digital Parts")
-
-        circuits_page = QWidget()
-        circuits_layout = QVBoxLayout(circuits_page)
-
-        for component in CIRCUIT_TYPES:
-            btn = QPushButton(component)
-            btn.setToolTip(component + ". Type its value below first, or double-click the part later")
-            btn.clicked.connect(lambda checked, c=component: self.tool_selected.emit(c))
-            circuits_layout.addWidget(btn)
-
-        circuits_layout.addStretch()
-        self.tool_box.addItem(circuits_page, "Circuit Parts")
-
-        props_group = QGroupBox("Properties")
-        props_layout = QFormLayout()
-
-        self.inputs_combo = QComboBox()
-        self.inputs_combo.addItems(["2", "3", "4", "5"])
-        props_layout.addRow("Inputs:", self.inputs_combo)
-
-        self.style_combo = QComboBox()
-        for style, title in GATE_STYLES.items():
-            self.style_combo.addItem(title, style)
-        self.style_combo.setToolTip("Symbols for the whole circuit. CDH is the US set with a pointed AND/NAND.")
-        props_layout.addRow("Style:", self.style_combo)
-
-        self.value_edit = QLineEdit()
-        props_layout.addRow("Value:", self.value_edit)
-
-
-        props_group.setLayout(props_layout)
-        main_layout.addWidget(props_group)
-
-        main_layout.addStretch()
-        # self.setLayout(main_layout)
-
-
-
-class CodeViewer(QWidget):
-    """Panel to view and edit generated TikZ code"""
-
-    def __init__(self):
-        super().__init__()
-        self.setup_ui()
-
-    def setup_ui(self):
-        layout = QVBoxLayout()
-
-        # Label
-        label = QLabel("Generated TikZ Code:")
-        layout.addWidget(label)
-
-        # Text editor
-        self.text_edit = QTextEdit()
-        self.text_edit.setFont(QFont("Courier", 10))
-        layout.addWidget(self.text_edit)
-
-        # Buttons
-        btn_layout = QHBoxLayout()
-
-        update_btn = QPushButton("Update Code")
-        update_btn.clicked.connect(lambda: self.update_code_requested())  # looked up late: the main window replaces it
-        btn_layout.addWidget(update_btn)
-
-        copy_btn = QPushButton("Copy")
-        copy_btn.clicked.connect(self.copy_to_clipboard)
-        btn_layout.addWidget(copy_btn)
-
-        export_pdf_btn = QPushButton("Export PDF")
-        export_pdf_btn.clicked.connect(lambda: self.export_pdf_requested())
-        btn_layout.addWidget(export_pdf_btn)
-
-        layout.addLayout(btn_layout)
-        self.setLayout(layout)
-
-    def update_code_requested(self):
-        """Signal to update the code from the canvas"""
-        pass  # Will be connected to main window
-
-    def export_pdf_requested(self):
-        """Signal to export PDF from the canvas"""
-        pass  # Will be connected to main window
-
-    def copy_to_clipboard(self):
-        """Copy code to clipboard"""
-        QApplication.clipboard().setText(self.text_edit.toPlainText())
-
-    def set_code(self, code):
-        """Set the displayed code"""
-        self.text_edit.setText(code)
-
-
-class LaTeXCircuitDesigner(QMainWindow):
-    """Main application window"""
-
-    FILE_FILTER = f"Circuits (*{circuit_file.SUFFIX});;All Files (*)"
-
-    def __init__(self):
-        super().__init__()
-        dark = theme.start_dark()
-        theme.apply(dark)
-        self.shown_code = None
-        self.path = None  # file of the open circuit
-        self.main_toolbar = HorizontalActionsToolbar(self)
-        self.setup_ui()
-        self.setup_menu()
-        self.setup_connections()
-        self.set_file(None)
-        self.main_toolbar.dark_action.setChecked(dark)
-
-    def set_dark(self, dark):
-        theme.apply(dark)
-        theme.settings().setValue("dark", dark)
-
-    def setup_ui(self):
-        self.setGeometry(100, 100, 1200, 800)
-
-        self.addToolBar(self.main_toolbar)
-
-        # Central widget with splitter
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-
-        main_layout = QHBoxLayout()
-        splitter = QSplitter(Qt.Horizontal)
-
-        # Tool panel
-        self.tool_panel = ToolPanel()
-        self.tool_panel.setMaximumWidth(200)
-        splitter.addWidget(self.tool_panel)
-
-        # Canvas
-        self.canvas = CircuitCanvas()
-        self.canvas_with_rulers = CanvasWithRulers(self.canvas)
-        splitter.addWidget(self.canvas_with_rulers)
-
-        # Code viewer
-        self.code_viewer = CodeViewer()
-        self.code_viewer.setMaximumWidth(350)
-        splitter.addWidget(self.code_viewer)
-
-        # Set splitter proportions
-        splitter.setSizes([200, 650, 350])
-
-        main_layout.addWidget(splitter)
-        central_widget.setLayout(main_layout)
-
-        # Auto-update code periodically
-        self.update_timer = QTimer()
-        self.update_timer.timeout.connect(self.update_code)
-        self.update_timer.start(1000)
-
-    def setup_menu(self):
-            menubar = self.menuBar()
-
-            file_menu = menubar.addMenu('File')
-            file_menu.addAction(self.main_toolbar.new_action)
-            file_menu.addAction(self.main_toolbar.open_action)
-            file_menu.addAction(self.main_toolbar.save_action)
-            file_menu.addAction(self.main_toolbar.save_as_action)
-            file_menu.addSeparator()
-            file_menu.addAction(self.main_toolbar.export_tikz_action)
-            file_menu.addAction(self.main_toolbar.export_pdf_action)
-            file_menu.addAction(self.main_toolbar.export_tex_action)
-
-            edit_menu = menubar.addMenu('Edit')
-            edit_menu.addAction(self.main_toolbar.undo_action)
-            edit_menu.addAction(self.main_toolbar.redo_action)
-            edit_menu.addSeparator()
-            edit_menu.addAction(self.main_toolbar.select_all_action)
-            edit_menu.addAction(self.main_toolbar.duplicate_action)
-            edit_menu.addAction(self.main_toolbar.delete_action)
-            if hasattr(self.main_toolbar, 'rotate_action'): # Add rotate action to menu
-                edit_menu.addAction(self.main_toolbar.rotate_action)
-
-
-    def setup_connections(self):
-        """Setup signal connections"""
-        self.tool_panel.tool_selected.connect(self.canvas.set_tool)
-        self.canvas.tool_panel = self.tool_panel
-        self.canvas.message.connect(self.statusBar().showMessage)
-        self.canvas.tool_changed.connect(self.main_toolbar.show_tool)
-        combo = self.tool_panel.style_combo
-        self.canvas.style_changed.connect(lambda style: combo.setCurrentIndex(combo.findData(style)))
-        combo.activated.connect(lambda: self.choose_gate_style(combo.currentData()))
-        saved = theme.settings().value("gate_style", "US")
-        self.canvas.set_gate_style(saved if saved in GATE_STYLES else "US")
-        self.canvas.history = [self.canvas.get_state()]  # the starting style is not an undo step
-        self.canvas.history_index = 0
-        self.canvas.set_tool("select")
-        self.code_viewer.export_pdf_requested = self.export_pdf
-        self.code_viewer.update_code_requested = lambda: self.code_viewer.set_code(self.canvas.get_all_tikz_code())
-        # Connect the new rotate action if it exists on the toolbar
-        if hasattr(self.main_toolbar, 'rotate_action'):
-            self.main_toolbar.rotate_action.triggered.connect(self.rotate_selected_gate)
-
-    def choose_gate_style(self, style):
-        self.canvas.set_gate_style(style)
-        theme.settings().setValue("gate_style", style)
-        self.update_code()
-
-    def rotate_selected_gate(self):
-        self.canvas.rotate_selected()
-
-    def new_circuit(self):
-        """Create a new circuit (can be undone)"""
-        if not self.confirm_discard():
-            return
-        self.canvas.cancel_connection()
-        self.canvas.commit()
-        self.canvas.load_state({"style": self.canvas.gate_style, "guides": {"horizontal": [], "vertical": []}, "parts": [], "dots": [], "texts": [], "wires": []})
-        self.canvas.commit()
-        self.set_file(None)
-        self.update_code()
-
-    def open_circuit(self):
-        """Open a circuit file"""
-        if not self.confirm_discard():
-            return
-        path, _ = QFileDialog.getOpenFileName(self, "Open Circuit", "", self.FILE_FILTER)
-        if not path:
-            return
-        before = self.canvas.get_state()
-        try:
-            state = circuit_file.load(path, COMPONENT_TYPES, GATE_TYPES, GATE_STYLES)
-            try:
-                self.canvas.load_state(state)
-            except IndexError:  # a wire to a pin or dot that isn't there
-                self.canvas.load_state(before)
-                raise ValueError("This circuit file is damaged.")
-        except (OSError, ValueError) as e:
-            QMessageBox.critical(self, "Error", f"Could not open {path}\n\n{e}")
-            return
-        self.canvas.history = [self.canvas.get_state()]
-        self.canvas.history_index = 0
-        self.set_file(path)
-        self.update_code()
-
-    def save_circuit(self):
-        """Save to the open file, or ask for one. Returns whether it was saved."""
-        return self.write_circuit(self.path) if self.path else self.save_circuit_as()
-
-    def save_circuit_as(self):
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save Circuit", self.path or "untitled" + circuit_file.SUFFIX, self.FILE_FILTER)
-        return bool(path) and self.write_circuit(path)
-
-    def write_circuit(self, path):
-        self.canvas.cancel_connection()
-        self.canvas.commit()
-        try:
-            circuit_file.save(path, self.canvas.get_state())
-        except OSError as e:
-            QMessageBox.critical(self, "Error", f"Could not save {path}\n\n{e}")
-            return False
-        self.set_file(path)
-        self.statusBar().showMessage(f"Saved {path}")
-        return True
-
-    def set_file(self, path):
-        """The circuit on the canvas is now exactly what is in `path` (None: a new, empty one)."""
-        self.path = path
-        self.saved_state = self.canvas.get_state()
-        self.setWindowTitle(f"{os.path.basename(path) if path else 'Untitled'}[*] - LaTeX Circuit Designer")
-        self.setWindowModified(False)
-
-    def is_modified(self):
-        state = self.canvas.get_state()
-        empty = not any(state[key] for key in ("parts", "dots", "texts", "wires"))
-        return state != self.saved_state and not (empty and not self.path)
-
-    def confirm_discard(self):
-        """Offer to save unsaved changes. Returns False if the user wants to stay."""
-        if not self.is_modified():
-            return True
-        answer = QMessageBox.question(self, "Unsaved changes", "Save the changes to this circuit first?",
-                                      QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
-        return self.save_circuit() if answer == QMessageBox.Save else answer == QMessageBox.Discard
-
-    def closeEvent(self, event):
-        event.setAccepted(self.confirm_discard())
-
-    def export_tikz(self):
-        """Export TikZ code to file"""
-        filename, _ = QFileDialog.getSaveFileName(
-            self, "Export TikZ Code", "", "LaTeX Files (*.tex);;All Files (*)"
-        )
-        if filename:
-            try:
-                code = self.canvas.get_all_tikz_code()
-                with open(filename, 'w', encoding='utf-8') as f:
-                    f.write(code)
-                QMessageBox.information(self, "Success", f"TikZ code exported to {filename}")
-            except Exception as e:
-                QMessageBox.critical(self, "Error", f"Failed to export: {str(e)}")
-
-    def export_pdf(self):
-        """Export circuit as PDF"""
-        filename, _ = QFileDialog.getSaveFileName(
-            self, "Export PDF", "", "PDF Files (*.pdf);;All Files (*)"
-        )
-        if filename:
-            try:
-                QApplication.setOverrideCursor(Qt.WaitCursor)
-                try:
-                    compile_pdf(self.canvas.generate_complete_document().dumps(), filename)
-                finally:
-                    QApplication.restoreOverrideCursor()
-                QMessageBox.information(self, "Success", f"PDF exported to {filename}")
-            except Exception as e:
-                QMessageBox.critical(self, "Error", f"Failed to export PDF: {str(e)}")
-
-    def export_complete_document(self):
-        """Export complete LaTeX document"""
-        filename, _ = QFileDialog.getSaveFileName(
-            self, "Export Complete Document", "", "LaTeX Files (*.tex);;All Files (*)"
-        )
-        if filename:
-            try:
-                doc = self.canvas.generate_complete_document()
-                doc.generate_tex(os.path.splitext(filename)[0])
-                QMessageBox.information(self, "Success", f"Complete document exported to {filename}")
-            except Exception as e:
-                QMessageBox.critical(self, "Error", f"Failed to export document: {str(e)}")
-
-    def delete_selected(self):
-        focus = self.canvas.scene.focusItem()
-        if isinstance(focus, TextItem) and focus.is_editing():
-            return  # the key belongs to the text being edited
-        self.canvas.delete_selected()
-        self.update_code()
-
-    def update_code(self):
-        self.setWindowModified(self.is_modified())
-        code = self.canvas.get_all_tikz_code()
-        if code != self.shown_code:  # leave edits, selection and scrolling alone until the circuit changes
-            self.shown_code = code
-            self.code_viewer.set_code(code)
-
-
-def main():
-    app = QApplication(sys.argv)
-
-    window = LaTeXCircuitDesigner()
-    window.show()
-
-    sys.exit(app.exec_())
-
-
-if __name__ == "__main__":
-    main()

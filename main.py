@@ -1,32 +1,9 @@
 import sys
 import traceback
-from PyQt5.QtCore import QEvent
-from PyQt5.QtWidgets import QApplication, QMainWindow, QMessageBox, QTabWidget
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QApplication, QMessageBox
 
-from logic.gates import LaTeXCircuitDesigner
-
-class MainApp(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.resize(1200, 800)
-
-        self.tabs = QTabWidget()
-        self.setCentralWidget(self.tabs)
-
-        # Add tabs
-        self.designer = LaTeXCircuitDesigner()
-        self.tabs.addTab(self.designer, "Gates")
-        self.setWindowTitle(self.designer.windowTitle())
-        self.designer.windowTitleChanged.connect(self.setWindowTitle)
-        self.designer.installEventFilter(self)
-
-    def eventFilter(self, watched, event):
-        if event.type() == QEvent.ModifiedChange:
-            self.setWindowModified(self.designer.isWindowModified())
-        return super().eventFilter(watched, event)
-
-    def closeEvent(self, event):
-        self.designer.closeEvent(event)  # tabs don't get one of their own
+from workspace import LaTeXCircuitDesigner
 
 shown_errors = set()
 
@@ -42,10 +19,11 @@ def show_error(kind, error, trace):
 
 
 def main():
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)  # sharp icons on Retina screens
     app = QApplication(sys.argv)
     sys.excepthook = show_error
 
-    window = MainApp()
+    window = LaTeXCircuitDesigner()
     window.show()
 
     sys.exit(app.exec_())

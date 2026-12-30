@@ -13,8 +13,8 @@ class GuideLine(QGraphicsLineItem):
         self.snap_threshold = 10  # Pixels for snapping
         
         # Appearance
-        self.normal_pen = QPen(QColor(0, 150, 255, 180), 1, Qt.DashLine)
-        self.hover_pen = QPen(QColor(0, 150, 255, 255), 2, Qt.DashLine)
+        self.normal_pen = QPen(QColor(0, 190, 210, 180), 1, Qt.DashLine)
+        self.hover_pen = QPen(QColor(0, 190, 210, 255), 2, Qt.DashLine)
         self.setPen(self.normal_pen)
         
         # Make it interactive

@@ -21,8 +21,14 @@ python main.py
 ```
 Drawing and exporting TikZ need nothing else. **Export PDF** also needs LaTeX: TeX Live or MiKTeX with the `standalone` package, or [Tectonic](https://tectonic-typesetting.github.io).
 
+## Workspace
+- **Tools** (left): Selection, Hand, Zoom, Wire, Text, then one button per group of parts. Hold a part button to pick another part of its group.
+- **Parts** (right): every part as a thumbnail. Click one, then click the canvas.
+- **Properties** (right): position, rotation, inputs and value of the selected part. With nothing selected, Inputs and Value apply to the next part you place.
+- Panels can be dragged, floated, stacked and closed; the **Window** menu brings them back. The layout is remembered.
+
 ## Saving
-**Save** writes a `.circuit` file that **Open** reads back. Guide lines are not saved. You are asked about unsaved changes before closing, New or Open.
+**Save** writes a `.circuit` file that **Open** reads back. Guide lines are saved too. You are asked about unsaved changes before closing, New or Open.
 
 ## Wiring
 No need to pick a tool first:
@@ -34,13 +40,13 @@ No need to pick a tool first:
 Parts and labels can be dragged with any tool active; there is no need to switch to Select.
 
 ## Math in labels
-Put LaTeX math between `$` signs in a text label (or in an input/output name) and it is drawn on the canvas, e.g. `$F = \overline{A \cdot B} \oplus C_{in}$`. Double-click to edit the source. The export contains exactly what you typed.
+Put LaTeX math between `$` signs in a text label (or in an input/output name) and it is drawn on the canvas, e.g. `$F = \overline{A \cdot B} \oplus C_{in}$`. Double-click to edit the source. Commands and math are exported as typed; outside math, characters such as `_`, `%` and `&` are escaped for you.
 
 ## Styles
 **Properties > Style** switches the whole circuit: US, IEC (European rectangles with `&`, `≥1`, `=1`, box resistors, plain circles for sources) or CDH (US with a pointed AND/NAND). The export uses the matching TikZ shapes.
 
 ## Circuit parts
-Resistor, capacitor, inductor, voltage and current source are under **Circuit Parts**. Type the value (math works) into **Properties > Value** before placing one, or double-click it later. Their pins can be wired in any direction.
+Resistor, capacitor, inductor, voltage and current source, diode and ground are under **Circuit Parts**. Type the value (math works) into **Properties > Value** before placing one, or double-click it later. Their pins can be wired in any direction.
 
 ## Shortcuts
 Single keys work while the canvas has focus (click it once).
@@ -57,20 +63,24 @@ Single keys work while the canvas has focus (click it once).
 | Select tool          | `V` or `Esc`         |
 | Wire tool            | `W`                  |
 | Text tool            | `T`                  |
+| Hand tool            | `H`, or hold `Space` and drag |
+| Zoom tool            | `Z` (`Alt`-click zooms out) |
 | Rotate selected      | `R` or `Ctrl + R`    |
 | Move selected by one grid cell | Arrow keys |
 | Delete selected      | `Delete` or `Backspace` |
 | New / Open           | `Ctrl + N` / `Ctrl + O` |
 | Save / Save As       | `Ctrl + S` / `Ctrl + Shift + S` |
 | Undo / Redo          | `Ctrl + Z` / `Ctrl + Shift + Z` |
+| Cut / Copy / Paste   | `Ctrl + X` / `Ctrl + C` / `Ctrl + V` |
 | Duplicate selected   | `Ctrl + D`           |
 | Select all           | `Ctrl + A`           |
 | Zoom in / out        | `Ctrl + Wheel`, trackpad pinch, `Ctrl + =` / `Ctrl + -` |
-| Reset zoom           | `Ctrl + 0`           |
+| Fit circuit / 100%   | `Ctrl + 0` / `Ctrl + 1` |
+| Export PDF           | `Ctrl + E`           |
 | Toggle grid display  | `G`                  |
 | Dark / light mode    | `Ctrl + Shift + D`   |
 | Toggle rulers        | `Shift + R`          |
-| Add guide line       | Click a ruler (drag to move, right-click to remove) |
+| Add guide line       | Drag out of a ruler, or click it (drag to move, right-click to remove) |
 | Rename input/output, change a value, edit text | Double-click it |
 
 On a Mac, `Ctrl` is `Cmd`.
@@ -88,7 +98,7 @@ On a Mac, `Ctrl` is `Cmd`.
 - [x] ~~The ability to add text~~
 - [x] ~~Multi-wiring from the same Node/Wire~~
 - [x] ~~Save / Open circuits~~
-- [x] ~~Circuit parts~~ (resistor, capacitor, inductor, voltage and current source)
+- [x] ~~Circuit parts~~ (resistor, capacitor, inductor, voltage and current source, diode, ground)
 
 ## Testing
 `python tests/selfcheck.py` drives the app without a window and checks wiring, editing, saving and export.

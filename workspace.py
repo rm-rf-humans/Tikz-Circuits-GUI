@@ -6,20 +6,20 @@ from PyQt5.QtCore import QSize, Qt, QTimer
 from PyQt5.QtGui import QFontDatabase
 from PyQt5.QtWidgets import (QAction, QApplication, QComboBox, QDockWidget, QDoubleSpinBox, QFileDialog, QFormLayout,
                              QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
-                             QPushButton, QScrollArea, QTextEdit, QToolButton, QVBoxLayout, QWidget)
+                             QPushButton, QScrollArea, QSpinBox, QTextEdit, QToolButton, QVBoxLayout, QWidget)
 
 import theme
 from logic import circuit_file
 from logic.gates import (BLOCK_SPECS, CIRCUIT_TYPES, COMPONENT_TYPES, GATE_STYLES, GATE_TYPES, PX_PER_CM,
-                         TERMINAL_TYPES, CanvasWithRulers, CircuitCanvas, GateItem, TerminalItem,
-                         TextItem, make_component, shortcut_hint)
+                         TERMINAL_TYPES, CanvasWithRulers, CircuitCanvas, GateItem, TextItem,
+                         make_component, shortcut_hint)
 from logic.pdf_export import compile_pdf
 from toolbar import icons
 from toolbar.app_toolbar import TOOLS, HorizontalActionsToolbar, ToolStrip
 
-PART_GROUPS = {"Logic Gates": GATE_TYPES, "Digital Parts": TERMINAL_TYPES + list(BLOCK_SPECS),
+PART_GROUPS = {"Logic Gates": GATE_TYPES, "Digital Parts": TERMINAL_TYPES + ["Block"] + list(BLOCK_SPECS),
                "Circuit Parts": CIRCUIT_TYPES}
-BLOCK_CAPTIONS = {"MUX 2:1": "MUX\n2:1", "MUX 4:1": "MUX\n4:1", "DEC 2:4": "DEC\n2:4", "Half Adder": "HA", "Full Adder": "FA"}
+BLOCK_CAPTIONS = {"Block": "n:m", "MUX 2:1": "MUX\n2:1", "MUX 4:1": "MUX\n4:1", "DEC 2:4": "DEC\n2:4", "Half Adder": "HA", "Full Adder": "FA"}
 
 
 def part_title(kind):
@@ -87,10 +87,14 @@ class PropertiesPanel(QWidget):
         self.angle_combo.activated.connect(self.rotate_item)
         form.addRow("Rotate", self.angle_combo)
 
-        self.inputs_combo = QComboBox()
-        self.inputs_combo.addItems(["2", "3", "4", "5"])
-        self.inputs_combo.activated.connect(self.choose_inputs)
-        form.addRow("Inputs", self.inputs_combo)
+        self.pin_boxes = {}
+        for kind, tip in (("input", "Any multi-input gate or a Block"),
+                          ("output", "Blocks only: a gate has one output, drag from its wire to branch it")):
+            box = self.pin_boxes[kind] = QSpinBox()
+            box.setKeyboardTracking(False)
+            box.setToolTip(f"{tip}. Up to {circuit_file.MAX_PINS}")
+            box.valueChanged.connect(lambda count, k=kind: self.choose_pin_count(k, count))
+            form.addRow(f"{kind.title()}s", box)
 
         self.value_edit = QLineEdit()
         self.value_edit.setPlaceholderText("Name or value, $math$ works")
@@ -105,6 +109,7 @@ class PropertiesPanel(QWidget):
         form.addRow("Style", self.style_combo)
         canvas.selection_changed.connect(self.refresh)
         canvas.changed.connect(self.refresh)
+        canvas.tool_changed.connect(self.refresh)
 
     def selected(self):
         return [i for i in self.canvas.scene.selectedItems() if isinstance(i, (GateItem, TextItem))]
@@ -120,19 +125,21 @@ class PropertiesPanel(QWidget):
         turnable = isinstance(one, GateItem)
         self.angle_combo.setEnabled(turnable)
         self.angle_combo.setCurrentIndex(one.angle // 90 if turnable else 0)
-        gates = [i for i in items if i in self.gates(items)]
-        self.inputs_combo.setEnabled(bool(gates) or not items)
-        self.inputs_combo.setCurrentText(str(gates[0].num_inputs if gates else self.canvas.new_inputs))
-        named = isinstance(one, TerminalItem)
+        placing_block = not items and self.canvas.current_tool == "Block"
+        for kind, box in self.pin_boxes.items():
+            parts = [i for i in items if isinstance(i, GateItem) and kind in i.adjustable]
+            fewest = min((i.adjustable[kind] for i in parts), default=1 if placing_block or kind == "output" else 2)
+            box.blockSignals(True)
+            box.setEnabled(bool(parts) or placing_block or (kind == "input" and not items))
+            box.setRange(fewest, circuit_file.MAX_PINS)
+            box.setValue(getattr(parts[0], f"num_{kind}s") if parts else
+                         getattr(self.canvas, f"new_{kind}s") if box.isEnabled() else 1)
+            box.blockSignals(False)
+        named = hasattr(one, "label")
         self.value_edit.setEnabled(named or not items)
         value = one.label if named else "" if items else self.canvas.new_label
         if self.value_edit.text() != value:  # setting it moves the text cursor
             self.value_edit.setText(value)
-
-    @staticmethod
-    def gates(items):
-        return [i for i in items if isinstance(i, GateItem) and i.gate_type in GATE_TYPES
-                and i.gate_type not in ("NOT", "BUF")]
 
     def move_item(self):
         self.selected()[0].setPos(self.x_box.value() * PX_PER_CM, -self.y_box.value() * PX_PER_CM)
@@ -145,12 +152,11 @@ class PropertiesPanel(QWidget):
             item.rotate_gate()
         self.canvas.commit()
 
-    def choose_inputs(self):
-        count = int(self.inputs_combo.currentText())
+    def choose_pin_count(self, kind, count):
         if self.selected():
-            self.canvas.set_inputs(count)
+            self.canvas.set_pin_count(kind, count)
         else:
-            self.canvas.new_inputs = count
+            setattr(self.canvas, f"new_{kind}s", count)
 
     def edit_value(self, text):
         if self.selected():
@@ -213,7 +219,7 @@ class LaTeXCircuitDesigner(QMainWindow):
         theme.settings().setValue("dark", dark)
 
     def part_action(self, kind):
-        if kind in BLOCK_SPECS:
+        if kind == "Block" or kind in BLOCK_SPECS:
             draw = icons.block(BLOCK_CAPTIONS.get(kind, kind.replace(" ", "\n")))
         elif kind in TERMINAL_TYPES:
             draw = icons.terminal("A" if kind == "INPUT" else "F", kind == "INPUT")
@@ -265,7 +271,7 @@ class LaTeXCircuitDesigner(QMainWindow):
         self.panels = [self.add_panel("Parts", PartsPanel(parts)), self.add_panel("Properties", self.tool_panel),
                        self.add_panel("TikZ Code", self.code_viewer)]
         self.resizeDocks(self.panels, [300] * 3, Qt.Horizontal)
-        self.resizeDocks(self.panels, [390, 200, 230], Qt.Vertical)
+        self.resizeDocks(self.panels, [370, 230, 220], Qt.Vertical)
 
         self.zoom_box = QComboBox()
         self.zoom_box.setEditable(True)

@@ -45,6 +45,11 @@ Put LaTeX math between `$` signs in a text label (or in an input/output name) an
 ## Styles
 **Properties > Style** switches the whole circuit: US, IEC (European rectangles with `&`, `≥1`, `=1`, box resistors, plain circles for sources) or CDH (US with a pointed AND/NAND). The export uses the matching TikZ shapes.
 
+## Inputs and outputs
+- **Properties > Inputs** sets the number of inputs of AND, OR, NAND, NOR, XOR and XNOR, from 2 to 32, before or after placing the gate. Wires on inputs you remove go too; undo brings them back.
+- A gate has one output. To feed several parts, branch its wire.
+- For anything else, place a **Block** (Digital Parts): a box with 1 to 32 inputs and 1 to 32 outputs and any name in **Value**, math included.
+
 ## Circuit parts
 Resistor, capacitor, inductor, voltage and current source, diode and ground are under **Circuit Parts**. Type the value (math works) into **Properties > Value** before placing one, or double-click it later. Their pins can be wired in any direction.
 
@@ -60,6 +65,7 @@ Single keys work while the canvas has focus (click it once).
 | INPUT / OUTPUT       | `I` / `Shift + I`    |
 | D FF / JK FF         | `F` / `Shift + F`    |
 | MUX 2:1 / MUX 4:1    | `M` / `Shift + M`    |
+| Block (any inputs and outputs) | `B`        |
 | Select tool          | `V` or `Esc`         |
 | Wire tool            | `W`                  |
 | Text tool            | `T`                  |
@@ -90,7 +96,7 @@ On a Mac, `Ctrl` is `Cmd`.
 - [x] ~~Drifting from the gates' output while wiring in y-direction (Bug)~~
 - [x] ~~Auto-detection of wires' crossings~~ (ending a wire on a wire joins it with a dot; plain crossings stay unconnected)
 - [x] ~~Rotation of gates still buggy (inputs and outputs of the gates do NOT rotate)~~
-- [x] ~~More digital components~~ (BUF, multi-input gates, inputs/outputs, D/T/JK/SR flip-flops, MUX 2:1 & 4:1, decoder 2:4, half & full adder)
+- [x] ~~More digital components~~ (BUF, multi-input gates, inputs/outputs, D/T/JK/SR flip-flops, MUX 2:1 & 4:1, decoder 2:4, half & full adder, blocks with any number of inputs and outputs)
 - [x] ~~More styles and formats~~ (US, IEC, CDH)
 - [x] ~~Zooming in and out~~
 - [x] ~~Auto alignment of gates~~ (dragged parts snap to the grid and guides)

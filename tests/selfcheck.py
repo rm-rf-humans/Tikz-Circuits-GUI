@@ -341,8 +341,9 @@ c.set_gate_style("US")
 # Properties: change what is selected, or set up the next part
 win.new_circuit()
 panel = win.tool_panel
+inputs_box, outputs_box = panel.pin_boxes["input"], panel.pin_boxes["output"]
 gate, feeds = place("AND", 0, 0), [place("INPUT", -200, y) for y in (-50, 0, 50, 100)]
-assert not panel.x_box.isEnabled() and panel.inputs_combo.isEnabled()
+assert not panel.x_box.isEnabled() and inputs_box.isEnabled() and not outputs_box.isEnabled()
 gate.setSelected(True)
 assert win.main_toolbar.title.text() == "AND"
 
@@ -352,7 +353,7 @@ def choose(combo, text):
     combo.activated.emit(combo.currentIndex())
 
 
-choose(panel.inputs_combo, "4")
+inputs_box.setValue(4)
 assert len(gate.input_points) == 4 and c.new_inputs == 2
 for feed, pin in zip(feeds, gate.input_points):
     drag(feed.output_points[0].get_scene_pos(), pin.get_scene_pos())
@@ -360,7 +361,7 @@ assert len(all_of(g.WireItem)) == 4
 check_wires()
 c.scene.clearSelection()
 gate.setSelected(True)
-choose(panel.inputs_combo, "3")
+inputs_box.setValue(3)
 assert len(gate.input_points) == 3 and len(all_of(g.WireItem)) == 3 and "inputs=nnn," in c.get_all_tikz_code()
 check_wires()
 win.main_toolbar.undo_action.trigger()
@@ -379,7 +380,53 @@ QTest.keyClicks(panel.value_edit, "En")
 QTest.keyClick(panel.value_edit, Qt.Key_Return)
 assert part("INPUT").label == "En" and c.history[c.history_index] == c.get_state() and not c.new_label
 
-assert not panel.inputs_combo.isEnabled()  # an input terminal has none
+assert not inputs_box.isEnabled() and not outputs_box.isEnabled()  # an input terminal has none
+
+# Any number of inputs, and blocks with any number of outputs
+win.new_circuit()
+c.set_tool("AND")
+inputs_box.setValue(12)
+gate = place("AND", 0, 0)
+assert len(gate.input_points) == 12 and "inputs=nnnnn," in c.get_all_tikz_code()
+inputs_box.setValue(2)
+key(Qt.Key_B)
+assert c.current_tool == "Block" and outputs_box.isEnabled()
+inputs_box.setValue(1)
+outputs_box.setValue(3)
+click((250, 0))
+block = part("Block")
+assert (len(block.input_points), len(block.output_points), block.label) == (1, 3, "Block")
+gate2 = place("OR", 0, -250)
+assert len(gate2.input_points) == 2  # the 1 was for blocks
+c.new_inputs, c.new_outputs = 2, 1
+out = place("OUTPUT", 450, 25)
+drag(gate.output_points[0].get_scene_pos(), block.input_points[0].get_scene_pos())
+drag(block.output_points[2].get_scene_pos(), out.input_points[0].get_scene_pos())
+assert len(all_of(g.WireItem)) == 2
+c.scene.clearSelection()
+block.setSelected(True)
+panel.value_edit.selectAll()
+QTest.keyClicks(panel.value_edit, "a much longer name for ALU_1")
+QTest.keyClick(panel.value_edit, Qt.Key_Return)
+assert block.PIN_X > 50 and block.PIN_X % g.GRID == 0 and r"ALU\_1" in c.get_all_tikz_code()
+check_wires()
+before = c.get_state()
+narrow = copy.deepcopy(before)  # as if saved where the name took less room
+narrow["wires"] = [(a, b, [(x - 25, y) for x, y in points]) for a, b, points in narrow["wires"]]
+c.load_state(narrow)
+check_wires()
+c.load_state(before)
+assert c.get_state() == before
+part("Block").setSelected(True)
+outputs_box.setValue(2)
+assert len(all_of(g.WireItem)) == 1 and len(part("Block").output_points) == 2
+win.main_toolbar.undo_action.trigger()
+assert len(all_of(g.WireItem)) == 2 and c.get_state() == before
+win.main_toolbar.select_all_action.trigger()
+inputs_box.setValue(3)
+inputs_box.setValue(1)  # gates in a mixed selection keep their minimum of two
+assert (part("Block").num_inputs, part("AND").num_inputs, part("OR").num_inputs) == (1, 2, 2)
+check_wires()
 
 # Copy, cut, paste; the clipboard may hold anything
 win.new_circuit()
@@ -498,6 +545,7 @@ with tempfile.TemporaryDirectory() as folder:
     key(Qt.Key_R)
     drag(a.output_points[0].get_scene_pos(), b.input_points[1].get_scene_pos())
     place("MUX 4:1", 200, 0)
+    c.scene.addItem(g.make_component("Block", 200, 200, 7, "$f_1$", 5))
     c.ruler_manager.add_horizontal_guide(210)
     c.scene.addItem(g.TextItem("≥ π\n" + source, QPointF(0, 250)))
     c.commit()
@@ -525,7 +573,7 @@ with tempfile.TemporaryDirectory() as folder:
         good = json.load(f)
     for where, bad in ((["format"], "other"), (["version"], 9), (["style"], []), (["wires"], None), (["guides"], []), (["guides", "vertical"], ["x"]), (["texts"], [1]),
                        (["parts", 0, 0], "NOPE"), (["parts", 0, 1], float("nan")), (["parts", 0, 1], "x"),
-                       (["parts", 0, 3], 45), (["wires", 0, 1, 1], 7), (["wires", 0, 1, 2], 7), (["wires", 0, 2], [])):
+                       (["parts", 0, 3], 45), (["parts", 0, 4], 33), (["parts", 0, 4], 2.0), (["parts", 0, 6], 0), (["wires", 0, 1, 1], 7), (["wires", 0, 1, 2], 7), (["wires", 0, 2], [])):
         broken = target = copy.deepcopy(good)
         for step in where[:-1]:
             target = target[step]
@@ -535,7 +583,8 @@ with tempfile.TemporaryDirectory() as folder:
         errors.clear()
         win.open_circuit()
         assert len(errors) == 1 and c.get_state() == saved, (where, bad, errors)
-    del good["guides"]  # as saved by the first beta
+    good.update(version=1, parts=[p[:6] for p in good["parts"]])  # as saved by the first beta
+    del good["guides"]
     with open(path, "w") as f:
         json.dump(good, f)
     win.open_circuit()

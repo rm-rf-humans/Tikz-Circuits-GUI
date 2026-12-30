@@ -37,7 +37,7 @@ BLOCK_SPECS = {
     "Full Adder": (["A", "B", "Cin"], ["S", "Cout"]),
 }
 CIRCUIT_TYPES = ["Resistor", "Capacitor", "Inductor", "VoltageSource", "CurrentSource", "Diode", "Ground"]
-COMPONENT_TYPES = GATE_TYPES + TERMINAL_TYPES + list(BLOCK_SPECS) + CIRCUIT_TYPES
+COMPONENT_TYPES = GATE_TYPES + TERMINAL_TYPES + list(BLOCK_SPECS) + ["Block"] + CIRCUIT_TYPES
 
 GRID = 25  # pins sit on multiples of this around a part's origin, so snapped parts always line up
 
@@ -50,6 +50,7 @@ COMPONENT_KEYS = {
     Qt.Key_I: ("INPUT", "OUTPUT"),
     Qt.Key_F: ("D FF", "JK FF"),
     Qt.Key_M: ("MUX 2:1", "MUX 4:1"),
+    Qt.Key_B: ("Block", "Block"),
 }
 
 TOOL_KEYS = {Qt.Key_V: "select", Qt.Key_W: "wire", Qt.Key_T: "text", Qt.Key_H: "hand", Qt.Key_Z: "zoom"}
@@ -108,7 +109,7 @@ def tikz_label(label):
     return r"$\overline{Q}$" if label == "Q'" else label
 
 
-def make_component(component_type, x, y, inputs=2, label=""):
+def make_component(component_type, x, y, inputs=2, label="", outputs=1):
     """Create the canvas item for a tool-panel component name."""
     if component_type in TERMINAL_TYPES:
         return TerminalItem(component_type, x, y, label)
@@ -116,6 +117,8 @@ def make_component(component_type, x, y, inputs=2, label=""):
         return CircuitPartItem(component_type, x, y, label)
     if component_type in BLOCK_SPECS:
         return BlockItem(component_type, x, y)
+    if component_type == "Block":
+        return CustomBlock(x, y, inputs, label, outputs)
     return GateItem(component_type, x, y, 1 if component_type in ("NOT", "BUF") else inputs)
 
 
@@ -154,7 +157,7 @@ class CircuitCanvas(QGraphicsView):
         self.hot_point = None          # highlighted pin/junction under the mouse
         self.press_pos = None          # where the left button went down, to tell clicks from drags
         self.pressed_junction = None
-        self.new_inputs, self.new_label = 2, ""  # for the next parts, set in the Properties panel
+        self.new_inputs, self.new_outputs, self.new_label = 2, 1, ""  # for the next parts, set in the Properties panel
         self.context_menu = None       # set by the main window
         self.right_click_used = False  # it cancelled a tool or removed a guide, so no menu
         self.pastes = 0
@@ -583,9 +586,13 @@ class CircuitCanvas(QGraphicsView):
     def place_component(self, scene_pos):
         pos = self.snap_position_to_grid(scene_pos)
         inputs, label = self.new_inputs, self.new_label.strip()
+        if self.current_tool != "Block":
+            inputs = max(inputs, 2)  # only a block can have a single one
+        elif not label:
+            label = "Block"
         if self.current_tool in TERMINAL_TYPES and not label:
             label = self.next_terminal_label(self.current_tool)
-        part = make_component(self.current_tool, pos.x(), pos.y(), inputs, label)
+        part = make_component(self.current_tool, pos.x(), pos.y(), inputs, label, self.new_outputs)
         part.set_style(self.gate_style)
         self.scene.addItem(part)
 
@@ -621,12 +628,12 @@ class CircuitCanvas(QGraphicsView):
         else:
             self.message.emit("Select a part first, then press R to rotate it.")
 
-    def set_inputs(self, count):
-        """Give the selected gates this many inputs; wires on pins that go are removed."""
+    def set_pin_count(self, kind, count):
+        """Give the selected parts this many inputs or outputs; wires on pins that go are removed."""
         self.set_hot_point(None)
         for item in self.scene.selectedItems():
-            if isinstance(item, GateItem) and item.gate_type in GATE_TYPES and item.gate_type not in ("NOT", "BUF"):
-                for pin in item.set_inputs(count):
+            if isinstance(item, GateItem) and kind in item.adjustable:
+                for pin in item.set_pin_count(kind, max(count, item.adjustable[kind])):
                     for wire in list(pin.connected_wires):
                         if wire.scene():
                             self.remove_wire(wire)
@@ -723,7 +730,8 @@ class CircuitCanvas(QGraphicsView):
             "guides": {k: [round(p, 2) for p in v] for k, v in self.ruler_manager.get_guide_positions().items()}}
         return {
             **state,
-            "parts": [(p.gate_type, *xy(p.pos()), p.angle, p.num_inputs, getattr(p, "label", "")) for p in parts],
+            "parts": [(p.gate_type, *xy(p.pos()), p.angle, p.num_inputs, getattr(p, "label", ""),
+                       p.num_outputs) for p in parts],
             "dots": [xy(d.pos()) for d in dots],
             "texts": [(t.toPlainText(), *xy(t.pos())) for t in chosen if isinstance(t, TextItem)],
             "wires": [(refs[w.start_connection], refs[w.end_connection], tuple(w.points)) for w in chosen
@@ -733,8 +741,8 @@ class CircuitCanvas(QGraphicsView):
     def add_state(self, state, offset=0, select=False):
         """Add everything in `state` to the canvas."""
         parts, dots, added = [], [], []
-        for kind, x, y, angle, inputs, label in state["parts"]:
-            part = make_component(kind, x + offset, y + offset, inputs, label)
+        for kind, x, y, angle, inputs, label, outputs in state["parts"]:
+            part = make_component(kind, x + offset, y + offset, inputs, label, outputs)
             part.set_style(self.gate_style)
             for _ in range(angle // 90):
                 part.rotate_gate()
@@ -752,6 +760,9 @@ class CircuitCanvas(QGraphicsView):
         for item in added:
             self.scene.addItem(item)
             item.setSelected(select)
+            if isinstance(item, WireItem) and (item.points[0], item.points[-1]) != (
+                    xy(item.start_connection.get_scene_pos()), xy(item.end_connection.get_scene_pos())):
+                item.update_position()  # a block can be wider here than where it was saved: fonts differ
 
     def load_state(self, state):
         """Replace the circuit and the guides."""
@@ -1085,10 +1096,10 @@ class GateItem(QGraphicsItem):
     FACING = {'input': (-1, 0), 'output': (1, 0)}  # which way wires leave the pins, unrotated
     digital = True  # pins are inputs and outputs, with rules about what may be joined
 
-    def __init__(self, gate_type, x, y, inputs=2):
+    def __init__(self, gate_type, x, y, inputs=2, outputs=1):
         super().__init__()
         self.gate_type = gate_type
-        self.num_inputs = inputs
+        self.num_inputs, self.num_outputs = inputs, outputs
         self.setPos(x, y)
 
         # Make it movable and selectable
@@ -1164,14 +1175,20 @@ class GateItem(QGraphicsItem):
         self.update_connected_wires()
         self.update()
 
-    def set_inputs(self, count):
-        """Change the number of inputs. Returns the pins that went, still holding their wires."""
+    @property
+    def adjustable(self):
+        """Kinds of pins whose number the user can change -> the fewest possible"""
+        return {'input': 2} if self.gate_type in GATE_TYPES and self.gate_type not in ("NOT", "BUF") else {}
+
+    def set_pin_count(self, kind, count):
+        """Change the number of inputs or outputs. Returns the pins that went, still holding their wires."""
         self.prepareGeometryChange()
-        self.num_inputs = count
+        setattr(self, f"num_{kind}s", count)
+        points = getattr(self, f"{kind}_points")
+        gone = points[count:]
+        del points[count:]
+        points += [ConnectionPoint(self, kind, n, 0, 0) for n in range(len(points), count)]
         self.width, self.height = self.size()
-        gone, self.input_points = self.input_points[count:], self.input_points[:count]
-        for n in range(len(self.input_points), count):
-            self.input_points.append(ConnectionPoint(self, 'input', n, 0, 0))
         self.place_pins()
         self.update_connected_wires()
         self.update()
@@ -1348,7 +1365,8 @@ class GateItem(QGraphicsItem):
         rotation_spec = f", rotate={tikz_angle(self.angle)}" if self.angle else ""
         lines = [f"    \\draw {tikz_point(self.local_to_scene(a))} -- {tikz_point(self.local_to_scene(b))};"
                  for a, b in self.leads()]
-        lines.append(f"    \\node[{name} gate {shape}, draw, {fill}logic gate inputs={'n' * self.num_inputs}, "
+        inputs = "n" * min(self.num_inputs, 5)  # TikZ enlarges gates with more; the leads show the real number
+        lines.append(f"    \\node[{name} gate {shape}, draw, {fill}logic gate inputs={inputs}, "
                      f"{size}, anchor=output{rotation_spec}] ({gate_id}) "
                      f"at {tikz_point(self.local_to_scene(QPointF(self.tip_x(), 0)))} {{}};")
         return "\n".join(lines)
@@ -1363,13 +1381,23 @@ class BlockItem(GateItem):
     def __init__(self, block_type, x, y):
         super().__init__(block_type, x, y, len(BLOCK_SPECS[block_type][0]))
 
+    def pin_names(self):
+        """(names of the inputs, names of the outputs)"""
+        return BLOCK_SPECS[self.gate_type]
+
+    def draw_title(self, painter, room):
+        painter.drawText(room, Qt.AlignHCenter | Qt.AlignTop, self.gate_type)
+
+    def tikz_title(self):
+        return self.gate_type
+
     def side_pins(self, count, x):
         # two pins straddle the middle row, more are consecutive rows
         rows = [-1, 1] if count == 2 else range(-((count - 1) // 2), count // 2 + 1)
         return [QPointF(x, r * GRID) for r in rows]
 
     def pin_layout(self):
-        left, right = BLOCK_SPECS[self.gate_type]
+        left, right = self.pin_names()
         return ([('input', p) for p in self.side_pins(len(left), -self.PIN_X)] +
                 [('output', p) for p in self.side_pins(len(right), self.PIN_X)])
 
@@ -1379,7 +1407,7 @@ class BlockItem(GateItem):
 
     def labeled_pins(self):
         """(pin position, body edge point, label, is_input) for every pin."""
-        left, right = BLOCK_SPECS[self.gate_type]
+        left, right = self.pin_names()
         for (kind, p), label in zip(self.pin_layout(), left + right):
             edge_x = self.width / 2 * (-1 if kind == 'input' else 1)
             yield p, QPointF(edge_x, p.y()), label, kind == 'input'
@@ -1391,7 +1419,7 @@ class BlockItem(GateItem):
         painter.drawRect(self.body_rect())
         painter.setFont(QFont("Arial", 8))
         r = self.body_rect()
-        painter.drawText(QRectF(r.left(), r.top() + 1, r.width(), 14), Qt.AlignHCenter | Qt.AlignTop, self.gate_type)
+        self.draw_title(painter, QRectF(r.left(), r.top() + 1, r.width(), 14))
         for p, edge, label, is_input in self.labeled_pins():
             painter.drawLine(p, edge)
             if label == "CLK":
@@ -1408,7 +1436,7 @@ class BlockItem(GateItem):
                  f"minimum height={r.height() / PX_PER_CM:.2f}cm, rotate={rot}] ({block_id}) "
                  f"at {tikz_point(self.local_to_scene(r.center()))} {{}};",
                  f"    \\node[font=\\scriptsize, anchor=north, rotate={rot}] at "
-                 f"{tikz_point(self.local_to_scene(QPointF(r.center().x(), r.top())))} {{{self.gate_type}}};"]
+                 f"{tikz_point(self.local_to_scene(QPointF(r.center().x(), r.top())))} {{{self.tikz_title()}}};"]
         for p, edge, label, is_input in self.labeled_pins():
             lines.append(f"    \\draw {tikz_point(self.local_to_scene(p))} -- {tikz_point(self.local_to_scene(edge))};")
             if label == "CLK":
@@ -1490,6 +1518,49 @@ class TerminalItem(GateItem):
         return (f"    \\draw {tikz_point(self.local_to_scene(a))} -- {tikz_point(self.local_to_scene(b))};\n"
                 f"    \\node[anchor={anchor}, rotate={rot}] ({terminal_id}) at "
                 f"{tikz_point(self.local_to_scene(at))} {{{escape_tex(self.label)}}};")
+
+
+class CustomBlock(BlockItem):
+    """Named box with any number of inputs and outputs. Double-click to rename."""
+
+    FONT = ("Arial", 8)
+    adjustable = {'input': 1, 'output': 1}
+
+    def __init__(self, x, y, inputs, label, outputs):
+        GateItem.__init__(self, "Block", x, y, inputs, outputs)
+        self.set_label(label)
+
+    math = TerminalItem.math
+    mouseDoubleClickEvent = TerminalItem.mouseDoubleClickEvent
+
+    def size(self):
+        return 2 * self.PIN_X - 20, 60
+
+    def pin_names(self):
+        return [f"I{n}" for n in range(self.num_inputs)], [f"O{n}" for n in range(self.num_outputs)]
+
+    def set_label(self, label):
+        self.prepareGeometryChange()
+        self.label = label
+        math_label = self.math()
+        text = math_label.viewBoxF() if math_label else QFontMetricsF(QFont(*self.FONT)).boundingRect(label)
+        # as wide as the name needs; LaTeX's font takes about 1.25 times the room of the one here
+        self.PIN_X = 2 * GRID + GRID * max(0, math.ceil((text.width() * 1.25 - 70) / (2 * GRID)))
+        self.width, self.height = self.size()
+        self.place_pins()
+        self.update_connected_wires()
+        self.update()
+
+    def draw_title(self, painter, room):
+        math_label = self.math()
+        if math_label:
+            size = math_label.viewBoxF().size()
+            math_label.render(painter, QRectF(QPointF(room.center().x() - size.width() / 2, room.top() + 1), size))
+        else:
+            painter.drawText(room, Qt.AlignHCenter | Qt.AlignTop, self.label)
+
+    def tikz_title(self):
+        return escape_tex(self.label)
 
 
 class CircuitPartItem(TerminalItem):

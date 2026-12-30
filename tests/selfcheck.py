@@ -313,6 +313,10 @@ for end in ("input_points", "output_points"):  # left to left, right to right
 drag(parts[0].output_points[0].get_scene_pos(), parts[1].input_points[0].get_scene_pos())
 assert len(all_of(g.WireItem)) == 3 and len(c.net_dots()) == 1, c.net_dots()
 check_wires()
+long_name = g.make_component("Resistor", 0, 0, label="a rather long value")
+room = long_name.width
+long_name.set_style("IEC")
+assert long_name.width == room > 60
 assert parts[0].math() and not below.label and place("INPUT", 0, 150).label == "A"
 for item in parts:
     c.scene.clearSelection()

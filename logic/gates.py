@@ -1367,7 +1367,10 @@ class CircuitPartItem(TerminalItem):
     """Two-pin circuit part with an optional value above it. Double-click to change the value."""
 
     digital = False
-    set_style = GateItem.set_style
+    def set_style(self, style):
+        self.prepareGeometryChange()  # width and height are those of the label, so they stay
+        self.style = style
+        self.update()
 
     def pin_layout(self):
         return [('input', QPointF(-self.PIN_X, 0)), ('output', QPointF(self.PIN_X, 0))]

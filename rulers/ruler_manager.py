@@ -21,8 +21,12 @@ class RulerManager(QObject):
         self.guide_manager = GuideLineManager(canvas.scene)
         
         # Connect signals
-        self.horizontal_ruler.ruler_clicked.connect(self.add_horizontal_guide)
-        self.vertical_ruler.ruler_clicked.connect(self.add_vertical_guide)
+        across, down = self.horizontal_ruler, self.vertical_ruler
+        across.ruler_clicked.connect(self.add_vertical_guide)  # a click on the top ruler gives an x position
+        down.ruler_clicked.connect(self.add_horizontal_guide)
+        # dragged onto the canvas, a guide lies parallel to the ruler it came from
+        across.dragged_off.connect(lambda pixels: self.add_horizontal_guide(down.widget_to_world(pixels)))
+        down.dragged_off.connect(lambda pixels: self.add_vertical_guide(across.widget_to_world(pixels)))
         
         # Connect to canvas view changes
         self.canvas.horizontalScrollBar().valueChanged.connect(self.update_rulers)
@@ -34,10 +38,12 @@ class RulerManager(QObject):
     def add_horizontal_guide(self, y_position):
         """Add a horizontal guide line"""
         self.guide_manager.add_horizontal_guide(y_position)
+        self.canvas.commit()
         
     def add_vertical_guide(self, x_position):
         """Add a vertical guide line"""
         self.guide_manager.add_vertical_guide(x_position)
+        self.canvas.commit()
         
     def update_rulers(self):
         """Update ruler display based on canvas state"""

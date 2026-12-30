@@ -10,10 +10,10 @@ class BaseRuler(QWidget):
     """Base class for rulers"""
     
     ruler_clicked = pyqtSignal(float)  # Emitted when ruler is clicked to add guide
+    dragged_off = pyqtSignal(float)    # Released over the canvas, this many pixels away from the ruler
     
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(25) if hasattr(self, '_is_horizontal') else self.setFixedWidth(25)
         self.scale = 1.0
         self.offset = 0.0
         self.grid_size = 25
@@ -31,6 +31,9 @@ class BaseRuler(QWidget):
         self.text_color = shade(0.76)
         self.major_tick_color = shade(0.6)
         self.minor_tick_color = shade(0.3)
+
+    def mousePressEvent(self, event):
+        event.accept()  # so the release comes here too
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -66,7 +69,6 @@ class HorizontalRuler(BaseRuler):
     """Horizontal ruler widget"""
     
     def __init__(self, parent=None):
-        self._is_horizontal = True
         super().__init__(parent)
         self.setFixedHeight(25)
         self.setCursor(Qt.CrossCursor)
@@ -92,8 +94,6 @@ class HorizontalRuler(BaseRuler):
         else:
             nice_spacing = 10 * magnitude
             
-        pixel_spacing = nice_spacing * self.scale
-        
         # Calculate starting position
         start_world = self.offset
         start_tick = math.floor(start_world / nice_spacing) * nice_spacing
@@ -132,17 +132,18 @@ class HorizontalRuler(BaseRuler):
         painter.setPen(QPen(self.major_tick_color, 1))
         painter.drawLine(0, self.height()-1, self.width(), self.height()-1)
         
-    def mousePressEvent(self, event):
+    def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
-            world_x = self.widget_to_world(event.x())
-            self.ruler_clicked.emit(world_x)
+            if self.rect().contains(event.pos()):
+                self.ruler_clicked.emit(self.widget_to_world(event.x()))
+            elif event.y() >= self.height():
+                self.dragged_off.emit(event.y() - self.height())
 
 
 class VerticalRuler(BaseRuler):
     """Vertical ruler widget"""
     
     def __init__(self, parent=None):
-        self._is_horizontal = False
         super().__init__(parent)
         self.setFixedWidth(25)
         self.setCursor(Qt.CrossCursor)
@@ -167,8 +168,6 @@ class VerticalRuler(BaseRuler):
         else:
             nice_spacing = 10 * magnitude
             
-        pixel_spacing = nice_spacing * self.scale
-        
         # Calculate starting position
         start_world = self.offset
         start_tick = math.floor(start_world / nice_spacing) * nice_spacing
@@ -211,7 +210,9 @@ class VerticalRuler(BaseRuler):
         painter.setPen(QPen(self.major_tick_color, 1))
         painter.drawLine(self.width()-1, 0, self.width()-1, self.height())
         
-    def mousePressEvent(self, event):
+    def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
-            world_y = self.widget_to_world(event.y())
-            self.ruler_clicked.emit(world_y)
+            if self.rect().contains(event.pos()):
+                self.ruler_clicked.emit(self.widget_to_world(event.y()))
+            elif event.x() >= self.width():
+                self.dragged_off.emit(event.x() - self.width())

@@ -1,3 +1,4 @@
+import json
 import sys
 import os
 import re
@@ -9,14 +10,14 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QHBoxLayout
                              QTextEdit, QSplitter, QFileDialog, QMessageBox, QGroupBox,
                              QFormLayout, QComboBox, QGraphicsEllipseItem, QGraphicsPolygonItem,
                              QGraphicsPathItem, QGridLayout, QFrame, QInputDialog)
-from PyQt5.QtCore import Qt, QEvent, QRect, QRectF, QPointF, pyqtSignal, QTimer, QLineF
+from PyQt5.QtCore import Qt, QEvent, QMimeData, QRect, QRectF, QPointF, pyqtSignal, QTimer, QLineF
 from PyQt5.QtGui import QPen, QBrush, QColor, QFont, QPainter, QPixmap, QPolygonF, QPainterPath, QPainterPathStroker, QTransform, QFontInfo, QFontMetricsF
 from pylatex import Document, Command, NoEscape
 
 
 import theme
 from theme import shade
-from rulers import RulerManager
+from rulers import GuideLine, RulerManager
 from toolbar.app_toolbar import HorizontalActionsToolbar
 from logic import circuit_file
 from logic.router import route, segment_hits
@@ -59,6 +60,8 @@ COMPONENT_KEYS = {
     Qt.Key_F: ("D FF", "JK FF"),
     Qt.Key_M: ("MUX 2:1", "MUX 4:1"),
 }
+
+TOOL_KEYS = {Qt.Key_V: "select", Qt.Key_W: "wire", Qt.Key_T: "text", Qt.Key_H: "hand", Qt.Key_Z: "zoom"}
 
 # TikZ "X gate US" input-to-output length = minimum width + this offset (pt), measured with pdflatex.
 TIKZ_GATE_LENGTH_OFFSET_PT = {"and": 0.4, "or": -4.16, "xor": 2.22, "nand": 4.6,
@@ -131,6 +134,9 @@ class CircuitCanvas(QGraphicsView):
     message = pyqtSignal(str)       # hint or problem for the status bar
     tool_changed = pyqtSignal(str)
     style_changed = pyqtSignal(str)
+    changed = pyqtSignal()          # the circuit, by an edit or by undo
+    zoomed = pyqtSignal(float)
+    CURSORS = {"select": Qt.ArrowCursor, "text": Qt.IBeamCursor, "zoom": Qt.PointingHandCursor}
 
     def __init__(self):
         super().__init__()
@@ -154,9 +160,12 @@ class CircuitCanvas(QGraphicsView):
         self.press_pos = None          # where the left button went down, to tell clicks from drags
         self.pressed_junction = None
         self.tool_panel = None  # set by the main window; supplies input count / label for new parts
+        self.context_menu = None       # set by the main window
+        self.right_click_used = False  # it cancelled a tool or removed a guide, so no menu
+        self.pastes = 0
 
         # Set scene size
-        self.scene.setSceneRect(-500, -500, 1000, 1000)
+        self.scene.setSceneRect(-2500, -2500, 5000, 5000)
 
         # Enable mouse tracking for preview wire
         self.setMouseTracking(True)
@@ -216,16 +225,28 @@ class CircuitCanvas(QGraphicsView):
         self.cancel_connection()
         self.scene.setFocusItem(None)  # finish editing a label
         self.current_tool = tool
-        self.setDragMode(QGraphicsView.RubberBandDrag if tool == "select" else QGraphicsView.NoDrag)
+        self.pan(tool == "hand")
         self.setFocus()  # single-key shortcuts work right after clicking a tool button
         self.tool_changed.emit(tool)
         self.show_hint()
+
+    def pan(self, on):
+        """Drag the view instead of the circuit: Hand tool, or Space held down."""
+        self.setInteractive(not on)
+        self.setDragMode(QGraphicsView.ScrollHandDrag if on else
+                         QGraphicsView.RubberBandDrag if self.current_tool == "select" else QGraphicsView.NoDrag)
+        if not on:
+            self.viewport().setCursor(self.CURSORS.get(self.current_tool, Qt.CrossCursor))
 
     def show_hint(self):
         if self.connecting:
             hint = "Click a pin or wire to connect  |  click empty space to add a corner  |  double-click to end here  |  Esc to cancel"
         elif self.current_tool == "select":
             hint = "Drag from any pin to draw a wire  |  double-click a wire to branch from it  |  R rotates, arrow keys nudge"
+        elif self.current_tool == "hand":
+            hint = "Drag to move the view  |  hold Space to do this with any tool  |  Esc to stop"
+        elif self.current_tool == "zoom":
+            hint = "Click to zoom in  |  Alt-click to zoom out  |  Esc to stop"
         elif self.current_tool == "wire":
             hint = "Click a pin or a wire to start  |  drag a part to move it  |  Esc to stop"
         elif self.current_tool == "text":
@@ -404,8 +425,16 @@ class CircuitCanvas(QGraphicsView):
     def mousePressEvent(self, event):
         pos = event.pos()
         self.press_pos = self.pressed_junction = None
-        if event.button() == Qt.RightButton and (self.connecting or self.current_tool != "select"):
+        self.right_click_used = event.button() == Qt.RightButton and (
+            self.connecting or self.current_tool != "select" or isinstance(self.itemAt(pos), GuideLine))
+        if self.right_click_used and (self.connecting or self.current_tool != "select"):
             self.escape()
+            return
+        if self.dragMode() == QGraphicsView.ScrollHandDrag:
+            super().mousePressEvent(event)
+            return
+        if self.current_tool == "zoom" and event.button() == Qt.LeftButton:
+            self.zoom(0.8 if event.modifiers() & Qt.AltModifier else 1.25)
             return
         if event.button() == Qt.LeftButton:
             if not self.connecting and self.on_movable(pos):
@@ -436,7 +465,21 @@ class CircuitCanvas(QGraphicsView):
         if self.current_tool == "select":
             super().mousePressEvent(event)
 
+    def contextMenuEvent(self, event):
+        if self.right_click_used or not self.context_menu:
+            return
+        item = self.itemAt(event.pos())
+        while item and not item.flags() & QGraphicsItem.ItemIsSelectable:
+            item = item.parentItem()
+        if item and not item.isSelected():
+            self.scene.clearSelection()
+            item.setSelected(True)
+        self.context_menu.popup(event.globalPos())
+
     def mouseReleaseEvent(self, event):
+        if self.dragMode() == QGraphicsView.ScrollHandDrag:
+            super().mouseReleaseEvent(event)
+            return
         dragged = self.press_pos is not None and \
             (event.pos() - self.press_pos).manhattanLength() >= QApplication.startDragDistance()
         junction, self.press_pos, self.pressed_junction = self.pressed_junction, None, None
@@ -451,6 +494,9 @@ class CircuitCanvas(QGraphicsView):
             self.commit()
 
     def mouseDoubleClickEvent(self, event):
+        if self.dragMode() == QGraphicsView.ScrollHandDrag or self.current_tool == "zoom":
+            self.mousePressEvent(event)  # just another click
+            return
         if self.connecting:
             if self.wire_has_corners:
                 self.finish_wire()
@@ -468,7 +514,7 @@ class CircuitCanvas(QGraphicsView):
     def mouseMoveEvent(self, event):
         if self.connecting:
             self.update_preview(event.pos())
-        if not event.buttons() or self.connecting:
+        if self.current_tool not in ("hand", "zoom") and (not event.buttons() or self.connecting):
             point = self.point_near(event.pos(), 12 if self.connecting else 8)
             if point is not self.hot_point:
                 self.set_hot_point(point)
@@ -498,10 +544,13 @@ class CircuitCanvas(QGraphicsView):
                 super().keyPressEvent(event)
         elif key == Qt.Key_Escape:
             self.escape()
+        elif key == Qt.Key_Space:
+            if not event.isAutoRepeat():
+                self.pan(True)
         elif key in COMPONENT_KEYS:
             self.set_tool(COMPONENT_KEYS[key][shift])
-        elif key in (Qt.Key_V, Qt.Key_W, Qt.Key_T):
-            self.set_tool({Qt.Key_V: "select", Qt.Key_W: "wire", Qt.Key_T: "text"}[key])
+        elif key in TOOL_KEYS:
+            self.set_tool(TOOL_KEYS[key])
         elif key == Qt.Key_R:
             self.toggle_rulers() if shift else self.rotate_selected()
         elif key == Qt.Key_G:
@@ -510,6 +559,15 @@ class CircuitCanvas(QGraphicsView):
             self.nudge_selected(*arrows[key])
         else:
             super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key_Space and not event.isAutoRepeat():
+            self.pan(self.current_tool == "hand")
+        super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event):
+        self.pan(self.current_tool == "hand")  # Space may be released elsewhere
+        super().focusOutEvent(event)
 
     def escape(self):
         """Back out one step: the wire being drawn, then the tool, then the selection."""
@@ -570,6 +628,30 @@ class CircuitCanvas(QGraphicsView):
             self.commit()
         else:
             self.message.emit("Select a part first, then press R to rotate it.")
+
+    def copy_selected(self):
+        """Selection to the clipboard. Returns whether there was any."""
+        state = self.get_state(self.scene.selectedItems())
+        if not any(state.values()):
+            return False
+        data = QMimeData()
+        data.setData(CLIPBOARD_FORMAT, json.dumps({"style": self.gate_style, **state}).encode())
+        QApplication.clipboard().setMimeData(data)
+        self.pastes = 0
+        return True
+
+    def paste(self):
+        try:
+            state = json.loads(bytes(QApplication.clipboard().mimeData().data(CLIPBOARD_FORMAT)))
+            circuit_file.check(state, COMPONENT_TYPES, GATE_TYPES, GATE_STYLES)
+        except (KeyError, TypeError, ValueError):
+            self.message.emit("There are no circuit parts on the clipboard.")
+            return
+        self.cancel_connection()
+        self.scene.clearSelection()
+        self.pastes += 1  # each one a bit further, so they don't pile up
+        self.add_state(state, offset=2 * self.grid_size * self.pastes, select=True)
+        self.commit()
 
     def nudge_selected(self, dx, dy):
         for item in self.scene.selectedItems():
@@ -683,6 +765,7 @@ class CircuitCanvas(QGraphicsView):
         self.style_changed.emit(self.gate_style)
         self.add_state(state)
         self.loading = False
+        self.changed.emit()
 
     def commit(self):
         """Record the circuit in the undo history if it changed."""
@@ -698,6 +781,7 @@ class CircuitCanvas(QGraphicsView):
             # shortcut: 200 full snapshots, store diffs if circuits reach thousands of parts
             self.history = self.history[:self.history_index + 1][-199:] + [state]
             self.history_index = len(self.history) - 1
+            self.changed.emit()
 
     def undo(self):
         self.step_history(-1)
@@ -740,13 +824,32 @@ class CircuitCanvas(QGraphicsView):
 
     def zoom(self, factor):
         """Zoom by factor, limited to 20%..500%."""
-        if 0.2 <= self.transform().m11() * factor <= 5:
-            self.scale(factor, factor)
-            self.ruler_manager.update_rulers()
+        scale = self.transform().m11() * factor
+        if 0.2 <= scale <= 5:
+            self.set_zoom(scale)
+
+    def set_zoom(self, scale):
+        scale = min(max(scale, 0.2), 5)
+        self.setTransform(QTransform.fromScale(scale, scale))
+        self.ruler_manager.update_rulers()
+        self.zoomed.emit(scale)
+
+    def fit_zoom(self):
+        """Show the whole circuit."""
+        area = QRectF()
+        for item in self.scene.items():
+            if isinstance(item, (GateItem, WireItem, TextItem)):
+                area |= item.sceneBoundingRect()
+        if area.isEmpty():
+            self.set_zoom(1)
+            self.centerOn(0, 0)
+            return
+        view = self.viewport().size()
+        self.set_zoom(min(view.width() / area.width(), view.height() / area.height(), 2.2) * 0.9)
+        self.centerOn(area.center())
 
     def reset_zoom(self):
-        self.resetTransform()
-        self.ruler_manager.update_rulers()
+        self.set_zoom(1)
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.ControlModifier:

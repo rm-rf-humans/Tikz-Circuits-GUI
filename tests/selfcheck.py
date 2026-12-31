@@ -13,6 +13,7 @@ from PyQt5.QtTest import QTest
 import logic.gates as g
 import workspace as w
 from logic.latex_label import escape_tex
+from logic.pdf_export import latex_environment
 from logic.router import route, segment_hits
 
 app = QApplication(sys.argv)
@@ -598,4 +599,17 @@ with tempfile.TemporaryDirectory() as folder:
 
     errors.clear()
     assert not win.write_circuit(os.path.join(folder, "missing", "x.circuit")) and errors
+
+# LaTeX runs with the user's own libraries, not those of the packaged Linux app
+kept = dict(os.environ), getattr(sys, "frozen", False)
+os.environ.update(LD_LIBRARY_PATH="/bundled", LD_LIBRARY_PATH_ORIG="/own")
+sys.frozen = True
+assert latex_environment()["LD_LIBRARY_PATH"] == "/own"
+del os.environ["LD_LIBRARY_PATH_ORIG"]
+assert "LD_LIBRARY_PATH" not in latex_environment()
+sys.frozen = False
+assert latex_environment()["LD_LIBRARY_PATH"] == "/bundled"
+os.environ.clear()
+os.environ.update(kept[0])
+sys.frozen = kept[1]
 print("selfcheck ok")

@@ -3,7 +3,25 @@ I luved doing my digital logic assignments in LaTeX; however, it took me so much
 
 https://github.com/user-attachments/assets/dbaecbd9-bba6-479d-9b57-e355bcf90986
 
-## Installation
+| Dark, US style | Light, IEC style |
+| :---: | :---: |
+| ![The app in dark mode with a logic circuit and an electrical circuit in US style](docs/dark.png) | ![The same circuits in light mode and IEC style](docs/light.png) |
+
+## Download
+Get the file for your system from the [Releases page](https://github.com/rm-rf-humans/Tikz-Circuits-GUI/releases). Python is not needed.
+
+| System | File | How to open it |
+| :--- | :--- | :--- |
+| macOS, Apple Silicon (M1 and later) | `Tikz-Circuits-GUI-macOS-Apple-Silicon.dmg` | Drag the app to Applications. The first time, macOS blocks it: go to **System Settings > Privacy & Security** and click **Open Anyway**. |
+| macOS, Intel | `Tikz-Circuits-GUI-macOS-Intel.dmg` | Same as above. |
+| Windows 10 and 11 (64-bit) | `Tikz-Circuits-GUI-Windows.zip` | Extract the whole folder, then run `Tikz-Circuits-GUI.exe`. If SmartScreen appears, click **More info > Run anyway**. |
+| Linux (64-bit Intel/AMD) | `Tikz-Circuits-GUI-Linux.AppImage` | `chmod +x Tikz-Circuits-GUI-Linux.AppImage`, then run it. |
+
+The warnings appear because the apps are not signed with a paid developer certificate.
+
+Drawing and exporting TikZ need nothing else. **Export PDF** also needs LaTeX: TeX Live or MiKTeX with the `standalone` package, or [Tectonic](https://tectonic-typesetting.github.io).
+
+## Run from source
 
 ### 1. Clone the Repository
 
@@ -19,7 +37,6 @@ pip install -r requirements.txt
 ```bash
 python main.py
 ```
-Drawing and exporting TikZ need nothing else. **Export PDF** also needs LaTeX: TeX Live or MiKTeX with the `standalone` package, or [Tectonic](https://tectonic-typesetting.github.io).
 
 ## Workspace
 - **Tools** (left): Selection, Hand, Zoom, Wire, Text, then one button per group of parts. Hold a part button to pick another part of its group.
@@ -108,3 +125,9 @@ On a Mac, `Ctrl` is `Cmd`.
 
 ## Testing
 `python tests/selfcheck.py` drives the app without a window and checks wiring, editing, saving and export.
+
+## Releasing
+Every push to `main` builds and tests all the apps on GitHub. To publish them as a release, push a tag:
+```bash
+git tag v0.2.0-beta && git push origin v0.2.0-beta
+```

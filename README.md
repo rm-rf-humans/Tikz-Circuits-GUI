@@ -3,9 +3,13 @@ I luved doing my digital logic assignments in LaTeX; however, it took me so much
 
 https://github.com/user-attachments/assets/dbaecbd9-bba6-479d-9b57-e355bcf90986
 
-| Dark, US style | Light, IEC style |
-| :---: | :---: |
-| ![The app in dark mode with a logic circuit and an electrical circuit in US style](docs/dark.png) | ![The same circuits in light mode and IEC style](docs/light.png) |
+**Dark mode, US style**
+
+![The app in dark mode with a logic circuit and an electrical circuit in US style](docs/dark.png)
+
+**Light mode, IEC style**
+
+![The same circuits in light mode and IEC style](docs/light.png)
 
 ## Download
 Get the file for your system from the [Releases page](https://github.com/rm-rf-humans/Tikz-Circuits-GUI/releases). Python is not needed.

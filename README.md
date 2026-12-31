@@ -107,27 +107,3 @@ Single keys work while the canvas has focus (click it once).
 | Rename input/output, change a value, edit text | Double-click it |
 
 On a Mac, `Ctrl` is `Cmd`.
-
-## To-Do List
-- [x] ~~Drifitng happens while wiring the outputs (Bug)~~
-- [x] ~~Drifting from the gates' output while wiring in y-direction (Bug)~~
-- [x] ~~Auto-detection of wires' crossings~~ (ending a wire on a wire joins it with a dot; plain crossings stay unconnected)
-- [x] ~~Rotation of gates still buggy (inputs and outputs of the gates do NOT rotate)~~
-- [x] ~~More digital components~~ (BUF, multi-input gates, inputs/outputs, D/T/JK/SR flip-flops, MUX 2:1 & 4:1, decoder 2:4, half & full adder, blocks with any number of inputs and outputs)
-- [x] ~~More styles and formats~~ (US, IEC, CDH)
-- [x] ~~Zooming in and out~~
-- [x] ~~Auto alignment of gates~~ (dragged parts snap to the grid and guides)
-- [x] ~~Completing the "Rulers" functionality~~
-- [x] ~~The ability to add text~~
-- [x] ~~Multi-wiring from the same Node/Wire~~
-- [x] ~~Save / Open circuits~~
-- [x] ~~Circuit parts~~ (resistor, capacitor, inductor, voltage and current source, diode, ground)
-
-## Testing
-`python tests/selfcheck.py` drives the app without a window and checks wiring, editing, saving and export.
-
-## Releasing
-Every push to `main` builds and tests all the apps on GitHub. To publish them as a release, push a tag:
-```bash
-git tag v0.2.0-beta && git push origin v0.2.0-beta
-```

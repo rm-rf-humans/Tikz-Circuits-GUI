@@ -1,0 +1,118 @@
+# Builds and tests the apps on every push to main. Pushing a tag such as v0.2.0 also releases them.
+name: Build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, file: Tikz-Circuits-GUI-macOS-Apple-Silicon.dmg }
+          - { os: macos-15-intel, file: Tikz-Circuits-GUI-macOS-Intel.dmg }
+          - { os: windows-2022, file: Tikz-Circuits-GUI-Windows.zip }
+          - { os: ubuntu-22.04, file: Tikz-Circuits-GUI-Linux.AppImage }  # an old Ubuntu, so it runs on newer ones too
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      FILE: ${{ matrix.file }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install the libraries Qt needs
+        if: runner.os == 'Linux'
+        run: >
+          sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libdbus-1-3 libxkbcommon-x11-0
+          libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0
+          libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1
+      - run: pip install -r requirements.txt pyinstaller==6.22.3 pillow==13.0.0
+
+      # The self-check is packaged the same way, to prove that fonts and libraries are in the package
+      - name: Package
+        run: |
+          options=(--noconfirm --log-level WARN --paths . --collect-data ziamath --collect-data ziafont --collect-data latex2mathml)
+          pyinstaller "${options[@]}" --windowed --name Tikz-Circuits-GUI --icon docs/icon.png \
+            --osx-bundle-identifier io.github.rm-rf-humans.tikz-circuits-gui main.py
+          pyinstaller "${options[@]}" --name selfcheck tests/selfcheck.py
+      - name: Self-check
+        env:
+          QT_QPA_PLATFORM: ${{ runner.os == 'Windows' && 'windows' || 'offscreen' }}
+        run: |
+          dist/selfcheck/selfcheck 2>&1 | tee check.log || { echo "::error::$(tail -n 6 check.log | tr -d '\r' | tr '\n' ' ')"; exit 1; }
+
+      - name: Make the disk image
+        if: runner.os == 'macOS'
+        run: |
+          mkdir image
+          cp -R dist/Tikz-Circuits-GUI.app image/
+          ln -s /Applications image/Applications
+          hdiutil create -volname "Tikz Circuits GUI" -srcfolder image -format UDZO "$FILE"
+      - name: Make the zip
+        if: runner.os == 'Windows'
+        run: cd dist && 7z a "../$FILE" Tikz-Circuits-GUI
+      - name: Make the AppImage
+        if: runner.os == 'Linux'
+        run: |
+          cp docs/icon.png dist/Tikz-Circuits-GUI/tikz-circuits-gui.png
+          ln -s Tikz-Circuits-GUI dist/Tikz-Circuits-GUI/AppRun
+          cat > dist/Tikz-Circuits-GUI/tikz-circuits-gui.desktop <<END
+          [Desktop Entry]
+          Type=Application
+          Name=Tikz Circuits GUI
+          Exec=Tikz-Circuits-GUI
+          Icon=tikz-circuits-gui
+          Categories=Education;Engineering;Electronics;
+          END
+          curl -fsSLo appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool" | sha256sum -c
+          chmod +x appimagetool
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run dist/Tikz-Circuits-GUI "$FILE"
+
+      # Linux runs in a clean container, where a library missing from the AppImage shows
+      - name: The app opens and stays open
+        run: |
+          case $RUNNER_OS in
+            macOS) app=(dist/Tikz-Circuits-GUI.app/Contents/MacOS/Tikz-Circuits-GUI) ;;
+            Windows) app=(dist/Tikz-Circuits-GUI/Tikz-Circuits-GUI.exe) ;;
+            Linux)
+              printf 'FROM ubuntu:24.04\nRUN apt-get update && apt-get install -y xvfb xauth libegl1 libgl1 libfontconfig1 libglib2.0-0t64 fonts-dejavu-core\n' | docker build -qt desktop -
+              app=(docker run --rm -v "$PWD:/app" desktop xvfb-run -a "/app/$FILE" --appimage-extract-and-run) ;;
+          esac
+          "${app[@]}" > app.log 2>&1 &
+          sleep 25
+          kill $! && ! grep Traceback app.log || { echo "::error::$(tail -n 6 app.log | tr -d '\r' | tr '\n' ' ')"; exit 1; }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.file }}
+          path: ${{ matrix.file }}
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      # A tag with a dash, such as v0.2.0-beta, is marked as a pre-release
+      - run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Tikz Circuits GUI $GITHUB_REF_NAME" \
+            ${{ contains(github.ref_name, '-') && '--prerelease' || '' }} \
+            --notes "How to install and open it: https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_REF_NAME#download" \
+            Tikz-Circuits-GUI-*
